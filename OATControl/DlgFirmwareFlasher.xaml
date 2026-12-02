@@ -43,8 +43,12 @@
                                             </ControlTemplate>
                                         </ToggleButton.Template>
                                     </ToggleButton>
-                                    <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                    <ContentPresenter x:Name="ContentSite" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
                                                       Margin="6,2,20,2" HorizontalAlignment="Left" VerticalAlignment="Center" IsHitTestVisible="False" />
+                                    <!-- Only for IsEditable: typing goes here, the arrow on the right still opens the list -->
+                                    <TextBox x:Name="PART_EditableTextBox" Style="{x:Null}" Visibility="Collapsed" Margin="4,0,20,0" VerticalContentAlignment="Center"
+                                             Background="Transparent" BorderThickness="0" Foreground="{TemplateBinding Foreground}" CaretBrush="{TemplateBinding Foreground}"
+                                             IsReadOnly="{TemplateBinding IsReadOnly}" />
                                     <Path Data="M0,0 L4,4 8,0" Stroke="{DynamicResource AppForegroundBrush}" StrokeThickness="1.5" Width="8" Height="5"
                                           HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0" Stretch="Uniform" IsHitTestVisible="False" />
                                 </Grid>
@@ -59,6 +63,10 @@
                             </Popup>
                         </Grid>
                         <ControlTemplate.Triggers>
+                            <Trigger Property="IsEditable" Value="True">
+                                <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="ContentSite" Property="Visibility" Value="Collapsed" />
+                            </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="MainBorder" Property="Background" Value="{DynamicResource AppButtonHoverBrush}" />
                             </Trigger>
@@ -187,6 +195,12 @@
                 <Button Grid.Column="7" Content="Refresh" Width="70" Height="26" Style="{StaticResource MainButtonStyle}" Click="OnRefreshPorts" x:Name="RefreshButton"/>
                 <CheckBox Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" x:Name="AllBranchesCheck" Content="List all releases and branches" Margin="0,4,0,0"
                           Checked="OnAllBranchesChanged" Unchecked="OnAllBranchesChanged" ToolTip="Also list the older releases and every branch of the firmware repository"/>
+                <!-- ESP32 only: flash over Wi-Fi with the firmware's OTA endpoint instead of the serial port -->
+                <CheckBox Grid.Row="1" Grid.Column="5" x:Name="OtaCheck" Content="Wi-Fi" Margin="0,4,8,0" VerticalAlignment="Center" Visibility="Collapsed"
+                          Checked="OnOtaChanged" Unchecked="OnOtaChanged"
+                          ToolTip="Flash over Wi-Fi (OTA) to this address instead of the serial port. The mount must already run firmware with WIFI_OTA_ENABLED 1, flashed once over USB, and the configuration must keep WIFI_OTA_ENABLED and the same WIFI_OTA_PASSWORD."/>
+                <ComboBox Grid.Row="1" Grid.Column="6" Grid.ColumnSpan="2" x:Name="OtaAddressBox" IsEditable="True" IsTextSearchEnabled="False" Height="26" Margin="0,4,0,0" Visibility="Collapsed"
+                          DropDownOpened="OnOtaAddressDropDown" ToolTip="IP address or host name of the mount. Mounts found on the network are listed."/>
             </Grid>
 
             <!-- Shown when no usable PlatformIO was found -->
@@ -206,6 +220,8 @@
                     <Button x:Name="FlashButton" Content="Build &amp; Flash" Width="110" Height="28" Margin="0,0,6,0" Style="{StaticResource MainButtonStyle}" Click="OnFlash"/>
                     <Button x:Name="CancelButton" Content="Cancel" Width="80" Height="28" Style="{StaticResource MainButtonStyle}" Click="OnCancel" IsEnabled="False"/>
                 </StackPanel>
+                <!-- Build, upload and post-flash checks: a percentage when known, else running -->
+                <ProgressBar DockPanel.Dock="Bottom" x:Name="FlashProgress" Height="6" Margin="0,4,8,0" Minimum="0" Maximum="1" Visibility="Collapsed"/>
                 <TextBlock x:Name="StatusText" Style="{StaticResource MetroTextBlock}" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="Bold"/>
             </DockPanel>
             <TextBox Grid.Row="5" x:Name="LogText" Style="{StaticResource Mono}"/>

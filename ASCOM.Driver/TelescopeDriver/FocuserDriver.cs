@@ -79,6 +79,7 @@ namespace ASCOM.OpenAstroTracker
 		/// Variable to whether we are connected
 		/// </summary>
 		private bool _isConnected;
+		private int _linkId;
 
 		/// <summary>
 		/// Initializes a new instance of the <see cref="OpenAstroTracker"/> class.
@@ -185,6 +186,7 @@ namespace ASCOM.OpenAstroTracker
 				{
 					_isConnected = value;
 					SharedResources.Connected = value;
+					_linkId = SharedResources.LinkId;
 				}
 			}
 		}
@@ -470,7 +472,7 @@ namespace ASCOM.OpenAstroTracker
 		/// <summary>
 		/// Returns true if there is a valid connection to the driver hardware
 		/// </summary>
-		private bool IsConnected => SharedResources.Connected && _isConnected;
+		private bool IsConnected => SharedResources.Connected && _isConnected && _linkId == SharedResources.LinkId;
 
 #endregion
 	}

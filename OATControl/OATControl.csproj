@@ -206,6 +206,7 @@
     <Compile Include="Firmware\FirmwareConfigWizard.cs" />
     <Compile Include="Firmware\FlashTools.cs" />
     <Compile Include="Firmware\WizardSteps.cs" />
+    <Compile Include="Firmware\WifiOta.cs" />
     <Page Include="DlgFirmwareFlasher.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>

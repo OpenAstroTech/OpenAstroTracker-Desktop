@@ -57,6 +57,7 @@
   <ItemGroup />
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>
-    <PostBuildEvent>copy $(TargetPath) $(SolutionDir)$(OutDir)</PostBuildEvent>
+    <PostBuildEvent>if not exist "$(SolutionDir)$(OutDir)" mkdir "$(SolutionDir)$(OutDir)"
+copy "$(TargetPath)" "$(SolutionDir)$(OutDir)"</PostBuildEvent>
   </PropertyGroup>
 </Project>

@@ -186,9 +186,11 @@ namespace ASCOM.OpenAstroTracker
 			this.ComboBoxComPort.FormattingEnabled = true;
 			this.ComboBoxComPort.Location = new System.Drawing.Point(94, 30);
 			this.ComboBoxComPort.Name = "ComboBoxComPort";
-			this.ComboBoxComPort.Size = new System.Drawing.Size(84, 21);
+			this.ComboBoxComPort.Size = new System.Drawing.Size(115, 21);
+			this.ComboBoxComPort.DropDownWidth = 220;
 			this.ComboBoxComPort.TabIndex = 21;
 			this.ComboBoxComPort.SelectedValueChanged += new System.EventHandler(this.ComboBoxComPort_SelectedValueChanged);
+			this.ComboBoxComPort.TextChanged += new System.EventHandler(this.ComboBoxComPort_SelectedValueChanged);
 			// 
 			// chkServer
 			// 
@@ -222,7 +224,7 @@ namespace ASCOM.OpenAstroTracker
 			this.Label1.Name = "Label1";
 			this.Label1.Size = new System.Drawing.Size(53, 13);
 			this.Label1.TabIndex = 18;
-			this.Label1.Text = "COM Port";
+			this.Label1.Text = "Port";
 			// 
 			// TableLayoutPanel1
 			// 

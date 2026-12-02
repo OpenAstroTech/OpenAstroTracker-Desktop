@@ -202,7 +202,7 @@ namespace ASCOM.OpenAstroTracker
 
 			// Persist new values of user settings to the ASCOM profile
 			// Update the state variables with results from the dialogue
-			_profile.ComPort = (string)ComboBoxComPort.SelectedItem;
+			_profile.ComPort = ComboBoxComPort.Text.Trim();
 			_profile.BaudRate = Convert.ToInt64(comboBoxBaudRate.SelectedItem);
 			_profile.DtrEnable = chkDTR.Checked;
 			this.DialogResult = System.Windows.Forms.DialogResult.OK;
@@ -299,6 +299,12 @@ namespace ASCOM.OpenAstroTracker
 					"300",
 				});
 
+			// A Wi-Fi address (typed in, or found below) is kept even when the mount can't be found right now.
+			if (WifiConnection.GetHost(_profile.ComPort) != null && !ComboBoxComPort.Items.Contains(_profile.ComPort))
+			{
+				ComboBoxComPort.Items.Insert(0, _profile.ComPort);
+			}
+
 			// Select the current port and baudrate if possible...
 			if (ComboBoxComPort.Items.Contains(_profile.ComPort))
 			{
@@ -309,6 +315,9 @@ namespace ASCOM.OpenAstroTracker
 			{
 				btnConnect.Enabled = false;
 			}
+
+			// Add the mounts that answer on the network, like OATControl lists them.
+			WifiConnection.Discover(entry => BeginInvoke(new Action(() => AddWifiMount(entry))), 3000);
 
 			if (comboBoxBaudRate.Items.Contains(_profile.BaudRate.ToString()))
 			{
@@ -374,7 +383,7 @@ namespace ASCOM.OpenAstroTracker
 				lblStatus.Text = "Connecting...";
 				lblStatus.Update();
 
-				_profile.ComPort = (string)ComboBoxComPort.SelectedItem;
+				_profile.ComPort = ComboBoxComPort.Text.Trim();
 				_profile.BaudRate = Convert.ToInt64(comboBoxBaudRate.SelectedItem);
 				SharedResources.WriteProfile(GetProfileData());
 
@@ -586,8 +595,33 @@ namespace ASCOM.OpenAstroTracker
 
 		private void ComboBoxComPort_SelectedValueChanged(object sender, EventArgs e)
 		{
-			_profile.ComPort = (string)ComboBoxComPort.SelectedItem;
+			_profile.ComPort = ComboBoxComPort.Text.Trim();
 			btnConnect.Enabled = (_oat != null) && !string.IsNullOrEmpty(_profile.ComPort);
+		}
+
+		private void AddWifiMount(string entry)
+		{
+			if (IsDisposed || ComboBoxComPort.Items.Contains(entry))
+			{
+				return;
+			}
+
+			// The saved address without the mount's name: show the name, but keep the selection.
+			var host = WifiConnection.GetHost(entry);
+			var selected = ComboBoxComPort.Text.Trim();
+			var index = ComboBoxComPort.Items.IndexOf(host);
+			if (index >= 0)
+			{
+				ComboBoxComPort.Items[index] = entry;
+				if (selected == host)
+				{
+					ComboBoxComPort.SelectedIndex = index;
+				}
+
+				return;
+			}
+
+			ComboBoxComPort.Items.Insert(0, entry);
 		}
 
 		private void btnManualSlew_MouseDown(object sender, MouseEventArgs e)
