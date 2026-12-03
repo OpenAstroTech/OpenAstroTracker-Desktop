@@ -14,14 +14,12 @@ namespace OATCommunications.ClientAdapters
 		private readonly string _hostToFind;
 		private int _port;
 		private UdpClient _udpClient;
-		private bool disposedValue;
+		private volatile bool disposedValue;
 
 		public UdpClientAdapter(string hostToFind, int port)
 		{
 			_hostToFind = hostToFind;
 			_port = port;
-			// create a udp client to listen for requests
-			_udpClient = new UdpClient();
 		}
 
 		public void StartClientSearch()
@@ -41,15 +39,26 @@ namespace OATCommunications.ClientAdapters
 
 		private void ReceiveCallback(IAsyncResult ar)
 		{
-			IPEndPoint remoteIpEndPoint = new IPEndPoint(IPAddress.Any, _port);
-			byte[] received = _udpClient.EndReceive(ar, ref remoteIpEndPoint);
-			string result = Encoding.UTF8.GetString(received);
-			var parts = result.Split(":@".ToCharArray(),StringSplitOptions.RemoveEmptyEntries);
-			if ((parts.Length == 3) && parts[0].Equals("skyfi"))
+			try
 			{
-				OnClientFound(new ClientFoundEventArgs(parts[1], IPAddress.Parse(parts[2])));
+				IPEndPoint remoteIpEndPoint = new IPEndPoint(IPAddress.Any, _port);
+				byte[] received = _udpClient.EndReceive(ar, ref remoteIpEndPoint);
+				string result = Encoding.UTF8.GetString(received);
+				var parts = result.Split(":@".ToCharArray(), StringSplitOptions.RemoveEmptyEntries);
+				if ((parts.Length == 3) && parts[0].Equals("skyfi") && IPAddress.TryParse(parts[2], out var address))
+				{
+					OnClientFound(new ClientFoundEventArgs(parts[1], address));
+				}
+				_udpClient.BeginReceive(new AsyncCallback(this.ReceiveCallback), null);
 			}
-			_udpClient.BeginReceive(new AsyncCallback(this.ReceiveCallback), null);
+			catch (Exception) when (disposedValue)
+			{
+				// The search ended (Dispose): the pending receive completes with an exception.
+			}
+			catch (SocketException)
+			{
+				// Also ends the search; an exception here would otherwise end the process.
+			}
 		}
 
 		public string SendCommand(string command)
@@ -79,6 +88,7 @@ namespace OATCommunications.ClientAdapters
 		{
 			if (!disposedValue)
 			{
+				disposedValue = true; // first: ReceiveCallback can run during the Dispose below
 				if (disposing)
 				{
 					_udpClient?.Dispose();
@@ -86,7 +96,6 @@ namespace OATCommunications.ClientAdapters
 
 				// TODO: free unmanaged resources (unmanaged objects) and override finalizer
 				// TODO: set large fields to null
-				disposedValue = true;
 			}
 		}
 

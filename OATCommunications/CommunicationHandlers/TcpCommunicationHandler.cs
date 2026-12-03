@@ -288,10 +288,20 @@ namespace OATCommunications.CommunicationHandlers
 		public override void DiscoverDeviceInstances(Action<string> addDevice)
 		{
 			_addCallback = addDevice;
+			_searcher?.Dispose(); // a search started less than DiscoveryTime ago
 			var searcher = new UdpClientAdapter("OAT", 4031);
+			_searcher = searcher;
 			searcher.ClientFound += OnWifiClientFound;
+
+			// Mounts reply within milliseconds. Then let go of port 4031: the mounts always reply to that port, and while
+			// OATControl holds it, other programs on this PC (such as the ASCOM driver) don't get their replies.
+			// Scheduled first, so the port is also released when the broadcast fails.
+			System.Threading.Tasks.Task.Delay(DiscoveryTime).ContinueWith(t => searcher.Dispose());
 			searcher.StartClientSearch();
 		}
+
+		private static readonly TimeSpan DiscoveryTime = TimeSpan.FromSeconds(3);
+		private UdpClientAdapter _searcher;
 
 		public override ICommunicationHandler CreateHandler(string device)
 		{

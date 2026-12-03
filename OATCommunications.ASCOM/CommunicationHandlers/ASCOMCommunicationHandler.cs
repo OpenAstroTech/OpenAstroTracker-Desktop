@@ -23,7 +23,6 @@ namespace OATCommunications.CommunicationHandlers
 		public ASCOMCommunicationHandler(string device)
 		{
 			Log.WriteLine($"COMMFACTORY: Creating ASCOM handler for {device} ...");
-			_oat = new ASCOM.DriverAccess.Telescope("ASCOM.OpenAstroTracker.Telescope");
 
 			// This probe runs before Connect() is ever called on this handler, so _oat is not
 			// yet connected: the :I# passthrough normally throws NotConnectedException here
@@ -32,6 +31,7 @@ namespace OATCommunications.CommunicationHandlers
 			// a failure here must not crash the app - Connect() does the real connection.
 			try
 			{
+				_oat = new ASCOM.DriverAccess.Telescope("ASCOM.OpenAstroTracker.Telescope");
 				foreach (var action in _oat.SupportedActions)
 				{
 					Log.WriteLine($"COMMFACTORY: ASCOM handler supported action: {action} ...");
@@ -46,7 +46,22 @@ namespace OATCommunications.CommunicationHandlers
 
 		public override string Name => "ASCOM";
 
-		public override bool Connected { get { return _oat?.Connected ?? false; } }
+		public override bool Connected
+		{
+			get
+			{
+				try
+				{
+					return _oat?.Connected ?? false;
+				}
+				catch (Exception ex)
+				{
+					// The driver process can end at any time, then every call on it fails.
+					Log.WriteLine($"ASCOM: Driver does not respond: {ex.Message}");
+					return false;
+				}
+			}
+		}
 
 		protected override void RunJob(Job job)
 		{
@@ -111,14 +126,26 @@ namespace OATCommunications.CommunicationHandlers
 			// leave it null on whichever handler instance it was called on. Re-create it
 			// here rather than risk an unhandled NullReferenceException taking down the
 			// whole app if this ever runs on an instance whose _oat is null.
-			if (_oat == null)
+			try
 			{
-				_oat = new ASCOM.DriverAccess.Telescope("ASCOM.OpenAstroTracker.Telescope");
+				if (_oat == null)
+				{
+					_oat = new ASCOM.DriverAccess.Telescope("ASCOM.OpenAstroTracker.Telescope");
+				}
+				_oat.Connected = true;
 			}
-			_oat.Connected = true;
+			catch (Exception ex)
+			{
+				Log.WriteLine($"ASCOM: Failed to connect: {ex.Message}");
+				return false;
+			}
+			if (!Connected)
+			{
+				return false;
+			}
 			StopJobsProcessor();
 			StartJobsProcessor();
-			return _oat.Connected;
+			return true;
 		}
 
 		public override void Disconnect()
@@ -127,7 +154,14 @@ namespace OATCommunications.CommunicationHandlers
 			StopJobsProcessor();
 			if (_oat != null)
 			{
-				_oat.Connected = false;
+				try
+				{
+					_oat.Connected = false;
+				}
+				catch (Exception ex)
+				{
+					Log.WriteLine($"ASCOM: Failed to disconnect: {ex.Message}");
+				}
 			}
 		}
 
@@ -162,15 +196,25 @@ namespace OATCommunications.CommunicationHandlers
 			// the real connection (on the other handler instance) is fully disconnected.
 			// Null it out instead; Connect()'s own null-check lazily creates a fresh
 			// instance on whichever handler instance actually needs one.
-			_oat = new ASCOM.DriverAccess.Telescope("ASCOM.OpenAstroTracker.Telescope");
 			try
 			{
-				_oat.SetupDialog();
+				_oat = new ASCOM.DriverAccess.Telescope("ASCOM.OpenAstroTracker.Telescope");
+				try
+				{
+					_oat.SetupDialog();
+				}
+				finally
+				{
+					var oat = _oat;
+					_oat = null;
+					oat.Dispose();
+				}
 			}
-			finally
+			catch (Exception ex)
 			{
-				_oat.Dispose();
-				_oat = null;
+				// The driver can't start, or ended while its dialog was open.
+				Log.WriteLine($"ASCOM: Setup dialog failed: {ex.Message}");
+				return false;
 			}
 			return true;
 		}

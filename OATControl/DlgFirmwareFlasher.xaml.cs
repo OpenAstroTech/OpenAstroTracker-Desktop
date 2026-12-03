@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using Microsoft.Win32;
+using OATCommunications.ClientAdapters;
 using OATCommunications.Utilities;
 using OATControl.Controls;
 using OATControl.Firmware;
@@ -117,6 +118,9 @@ namespace OATControl
 					ReleaseCombo.ItemsSource = new List<FirmwareRelease> { _customRelease };
 					ReleaseCombo.SelectedItem = _customRelease;
 				}
+
+				OtaAddressBox.Text = (string)state["otaAddress"] ?? "";
+				OtaCheck.IsChecked = (bool?)state["ota"] == true;
 			}
 			catch (Exception ex)
 			{
@@ -132,6 +136,8 @@ namespace OATControl
 				{
 					["answers"] = _wizard.ExportAnswers(),
 					["folder"] = _downloadedRelease?.LocalPath,
+					["ota"] = OtaCheck.IsChecked == true,
+					["otaAddress"] = OtaAddressBox.Text.Trim(),
 				};
 				System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(StateFile));
 				System.IO.File.WriteAllText(StateFile, state.ToString());
@@ -378,6 +384,17 @@ namespace OATControl
 
 			FooterText.Text = $"Wizard steps v{_wizard.SourceVersion} ({_stepsSource}). Firmware is downloaded to {FirmwareBuilder.WorkDirectory}.";
 
+			// The address of a mount connected over Wi-Fi is the one to flash; else keep the saved one.
+			var mountAddress = _mount?.MountConnected == true ? System.Text.RegularExpressions.Regex.Match(_mount.ConnectedDevice ?? "", @"\(([0-9.]+):\d+\)") : null;
+			if (mountAddress?.Success == true)
+			{
+				OtaAddressBox.Text = mountAddress.Groups[1].Value;
+			}
+			else if (string.IsNullOrWhiteSpace(OtaAddressBox.Text))
+			{
+				OtaAddressBox.Text = WifiOta.AddressFromConfiguration(ConfigText.Text) ?? "";
+			}
+
 			SetBusy(_busy);
 			if (!_pioSearched)
 			{
@@ -406,6 +423,7 @@ namespace OATControl
 				SelectEnvironmentForBoard();
 			}
 
+			StartOtaDiscovery(); // the board may be unchanged, so OnEnvChanged doesn't start it
 			await RefreshPortsAsync();
 		}
 
@@ -691,29 +709,27 @@ namespace OATControl
 				return;
 			}
 
-			if (upload && port == null)
+			var ota = upload && UseOta;
+			var otaAddress = OtaHost;
+			if (upload && !ota && port == null)
 			{
 				SetStatus("Select the serial port of the board.");
 				return;
 			}
 
-			if (upload && _mount?.MountConnected == true)
+			if (ota && otaAddress.Length == 0)
 			{
-				// This dialog is modal, so the user can't disconnect in the main window: offer to do it here.
-				if (MessageBox.Show(this, "OATControl is connected to the mount, which keeps the serial port busy.\n\nDisconnect from the mount now?", "Firmware",
-					MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)
-				{
-					_mount.Disconnect();
-				}
-
-				if (_mount.MountConnected)
-				{
-					SetStatus("OATControl is connected to the mount. Disconnect first so the serial port is free for flashing.");
-					return;
-				}
+				SetStatus("Enter the IP address of the mount to flash over Wi-Fi.");
+				return;
 			}
 
-			if (upload)
+			if (upload && !ota && !DisconnectMount("OATControl is connected to the mount, which keeps the serial port busy.\n\nDisconnect from the mount now?",
+				"OATControl is connected to the mount. Disconnect first so the serial port is free for flashing."))
+			{
+				return;
+			}
+
+			if (upload && !ota)
 			{
 				// Over ASCOM the driver keeps the port while any other client is connected, so test it for real.
 				string portError = null;
@@ -779,9 +795,41 @@ namespace OATControl
 				return;
 			}
 
+			string otaPassword = null;
+			if (ota)
+			{
+				// The new firmware must keep the endpoint and password, or the next Wi-Fi update needs USB again.
+				otaPassword = WifiOta.GetPassword(content);
+				if (otaPassword == null)
+				{
+					SetStatus("The configuration does not enable flashing over Wi-Fi. It needs #define WIFI_OTA_ENABLED 1 and the WIFI_OTA_PASSWORD of the firmware on the mount.");
+					return;
+				}
+
+				// The firmware asks to disconnect control clients; the mount restarts after the update.
+				if (!DisconnectMount("OATControl is connected to the mount. Disconnect from the mount now?\n\nThe mount restarts with the new firmware. Park it and stop tracking first.",
+					"OATControl is connected to the mount. Disconnect first: the mount restarts with the new firmware."))
+				{
+					return;
+				}
+
+				SaveState(); // the address
+			}
+
 			var pio = _pio;
 			await RunBusyAsync(async token =>
 			{
+				OtaState otaBefore = null;
+				if (ota)
+				{
+					// Before the build, which can take minutes.
+					otaBefore = await CheckMountForOtaAsync(otaAddress, otaPassword, token);
+					if (otaBefore == null)
+					{
+						return;
+					}
+				}
+
 				if (writeConfig)
 				{
 					FirmwareBuilder.WriteConfiguration(_firmwareDir, content);
@@ -813,40 +861,445 @@ namespace OATControl
 					FirmwareBuilder.ApplyHotPatches(_firmwareDir, env, AppendLog);
 				}
 
-				SetStatus(upload ? $"Building and flashing to {port.Port}... (the first build downloads compilers and can take several minutes)" : "Building... (the first build downloads compilers and can take several minutes)");
-				var exitCode = await FirmwareBuilder.BuildAsync(pio, _firmwareDir, env, upload ? port.Port : null, AppendLog, token);
+				const string firstBuild = " (the first build downloads compilers and can take several minutes)";
+				SetStatus(ota ? $"Building, then flashing over Wi-Fi to {otaAddress}...{firstBuild}" : upload ? $"Building and flashing to {port.Port}...{firstBuild}" : "Building..." + firstBuild);
+				ShowProgress(null);
+				var exitCode = await FirmwareBuilder.BuildAsync(pio, _firmwareDir, env, upload && !ota ? port.Port : null, AppendBuildLog, token, AppendLogText);
 				if (token.IsCancellationRequested)
 				{
 					SetStatus("Cancelled.");
 				}
-				else if (exitCode == 0)
+				else if (exitCode != 0)
 				{
-					SetStatus(upload ? "Firmware flashed successfully." : "Firmware built successfully.");
-					if (upload)
+					SetStatus($"PlatformIO failed (exit code {exitCode}). See the log above.");
+				}
+				else if (ota)
+				{
+					if (await FlashOverWifiAsync(otaAddress, otaPassword, env, otaBefore, token))
 					{
-						// A develop build reports the release's version, so the mount can't tell us what it runs. Remember
-						// the develop commit flashed here, so the "unreleased changes" notice doesn't announce it again.
-						// Flashing anything else forgets it: the mount no longer has that commit.
-						var settings = OATControl.ViewModels.AppSettings.Instance;
-						var isDevelop = _downloadedRelease?.ZipUrl == FirmwareBuilder.DevelopZipUrl && _downloadedRelease.CommitSha != null;
-						var wasCommit = System.Text.RegularExpressions.Regex.IsMatch(settings.SkippedFirmwareVersion ?? "", "^[0-9a-f]{40}$");
-						if (isDevelop || wasCommit)
-						{
-							settings.SkippedFirmwareVersion = isDevelop ? _downloadedRelease.CommitSha : "";
-							settings.Save();
-						}
+						RememberFlashedFirmware();
 					}
 				}
 				else
 				{
-					SetStatus($"PlatformIO failed (exit code {exitCode}). See the log above.");
+					SetStatus(upload ? "Firmware flashed successfully." : "Firmware built successfully.");
+					if (upload)
+					{
+						RememberFlashedFirmware();
+					}
 				}
 			});
+		}
+
+		private void RememberFlashedFirmware()
+		{
+			// A develop build reports the release's version, so the mount can't tell us what it runs. Remember
+			// the develop commit flashed here, so the "unreleased changes" notice doesn't announce it again.
+			// Flashing anything else forgets it: the mount no longer has that commit.
+			var settings = OATControl.ViewModels.AppSettings.Instance;
+			var isDevelop = _downloadedRelease?.ZipUrl == FirmwareBuilder.DevelopZipUrl && _downloadedRelease.CommitSha != null;
+			var wasCommit = System.Text.RegularExpressions.Regex.IsMatch(settings.SkippedFirmwareVersion ?? "", "^[0-9a-f]{40}$");
+			if (isDevelop || wasCommit)
+			{
+				settings.SkippedFirmwareVersion = isDevelop ? _downloadedRelease.CommitSha : "";
+				settings.Save();
+			}
+		}
+
+		/// <summary>
+		/// This dialog is modal, so the user can't disconnect in the main window: offers to do it here. Returns false if
+		/// OATControl is still connected.
+		/// </summary>
+		private bool DisconnectMount(string question, string stillConnected)
+		{
+			if (_mount?.MountConnected != true)
+			{
+				return true;
+			}
+
+			if (MessageBox.Show(this, question, "Firmware", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)
+			{
+				_mount.Disconnect();
+			}
+
+			if (_mount.MountConnected)
+			{
+				SetStatus(stillConnected);
+				return false;
+			}
+
+			return true;
+		}
+
+		private bool UseOta => OtaCheck.IsChecked == true && OtaCheck.Visibility == Visibility.Visible;
+
+		private void OnOtaChanged(object sender, RoutedEventArgs e)
+		{
+			UpdateOtaControls();
+			if (FlashPage.Visibility == Visibility.Visible)
+			{
+				SaveState(); // not while LoadState restores the checkbox: the folder isn't restored yet then
+				StartOtaDiscovery();
+			}
+		}
+
+		/// <summary>The host of the address box: "192.168.1.50", or the first part of a found entry "192.168.1.50 (OAE)".</summary>
+		private string OtaHost => OtaAddressBox.Text.Trim().Split(' ')[0];
+
+		private UdpClientAdapter _otaSearch;
+
+		private void OnOtaAddressDropDown(object sender, EventArgs e)
+		{
+			StartOtaDiscovery(); // search again, for a mount switched on since
+		}
+
+		/// <summary>Lists the mounts that answer the Wi-Fi discovery (like the connect dialog) in the address box, for 3 s.</summary>
+		private void StartOtaDiscovery()
+		{
+			if (!UseOta || _busy || _otaSearch != null || FlashPage.Visibility != Visibility.Visible)
+			{
+				return;
+			}
+
+			var search = new UdpClientAdapter("OAT", 4031);
+			_otaSearch = search;
+			search.ClientFound += (s, e) => Dispatcher.BeginInvoke(new Action(() => AddOtaMount($"{e.Address} ({e.Name})")));
+
+			// Then release port 4031, which other programs (such as the ASCOM driver) need for their own discovery.
+			Task.Delay(3000).ContinueWith(t =>
+			{
+				search.Dispose();
+				Dispatcher.BeginInvoke(new Action(() => _otaSearch = null));
+			});
+
+			try
+			{
+				search.StartClientSearch();
+			}
+			catch (Exception ex)
+			{
+				Log.WriteLine("FIRMWARE: Wi-Fi discovery failed: {0}", ex.Message);
+			}
+		}
+
+		private void AddOtaMount(string entry)
+		{
+			if (OtaAddressBox.Items.Contains(entry))
+			{
+				return;
+			}
+
+			OtaAddressBox.Items.Add(entry);
+
+			// An empty box, or the same address without the name: show the found entry. Not while the user types.
+			if (!_busy && !OtaAddressBox.IsKeyboardFocusWithin && (OtaAddressBox.Text.Trim().Length == 0 || OtaAddressBox.Text.Trim() == entry.Split(' ')[0]))
+			{
+				OtaAddressBox.Text = entry;
+			}
+		}
+
+		/// <summary>Wi-Fi flashing is offered for ESP32 boards only (everything that isn't AVR, like FirmwareBuilder assumes).</summary>
+		private void UpdateOtaControls()
+		{
+			var env = EnvCombo.SelectedItem as PioEnvironment;
+			OtaCheck.Visibility = OtaAddressBox.Visibility = env != null && !env.IsAvr ? Visibility.Visible : Visibility.Collapsed;
+			OtaCheck.IsEnabled = !_busy;
+			OtaAddressBox.IsEnabled = !_busy && UseOta;
+			PortCombo.IsEnabled = !_busy && !UseOta;
+		}
+
+		/// <summary>Sends an LX200 command over Wi-Fi and logs it. Returns null if the mount can't be reached or doesn't reply.</summary>
+		private async Task<string> TrySendAsync(string address, string command, CancellationToken token)
+		{
+			string reply;
+			try
+			{
+				reply = await WifiOta.SendCommandAsync(address, command, token);
+			}
+			catch (Exception ex) when (!token.IsCancellationRequested)
+			{
+				AppendLog($"{command} -> {ex.Message}");
+				return null;
+			}
+
+			AppendLog($"{command} -> {reply ?? "(no reply)"}");
+			return reply;
+		}
+
+		/// <summary>
+		/// Checks, before the build, that the mount runs firmware with the OTA endpoint in a state that can take an
+		/// update, and that it accepts the password. Changes nothing. Returns the state, or null after telling the user why not.
+		/// </summary>
+		private async Task<OtaState> CheckMountForOtaAsync(string address, string password, CancellationToken token)
+		{
+			SetStatus($"Checking the mount at {address}...");
+			string reply;
+			try
+			{
+				reply = await WifiOta.SendCommandAsync(address, ":XGOTA#", token);
+			}
+			catch (Exception ex) when (!token.IsCancellationRequested)
+			{
+				SetStatus($"Can't reach the mount at {address}:{WifiOta.Lx200Port} ({ex.Message}). Check the address, and that the mount and this PC are on the same network.");
+				return null;
+			}
+
+			AppendLog($":XGOTA# -> {reply ?? "(no reply)"}");
+			var state = OtaState.Parse(reply);
+			if (state == null || !state.EndpointRunning)
+			{
+				SetStatus("The firmware on the mount can't be flashed over Wi-Fi. Flash it once over USB with WIFI_OTA_ENABLED 1 and a WIFI_OTA_PASSWORD in the configuration.");
+				return null;
+			}
+
+			// VALID: confirmed. PENDING_VERIFY: a trial image from the last update; UNDEFINED: flashed over USB. Those two
+			// are confirmed after the build, just before the upload. Any other state can't safely take an update.
+			if (state.State != "VALID" && state.State != "PENDING_VERIFY" && state.State != "UNDEFINED")
+			{
+				SetStatus($"The firmware on the mount is in OTA state {state.State}, which can't safely take an update over Wi-Fi. Flash it over USB.");
+				return null;
+			}
+
+			string wrongPassword;
+			try
+			{
+				wrongPassword = await WifiOta.CheckPasswordAsync(address, password, token);
+			}
+			catch (Exception ex) when (!token.IsCancellationRequested)
+			{
+				SetStatus($"Can't reach the Wi-Fi flash endpoint at {address}:{WifiOta.OtaPort} ({ex.GetBaseException().Message}).");
+				return null;
+			}
+
+			if (wrongPassword != null)
+			{
+				AppendLog(wrongPassword);
+				SetStatus("The mount refused the WIFI_OTA_PASSWORD of the configuration. It must be the same as in the firmware on the mount.");
+				return null;
+			}
+
+			return state;
+		}
+
+		private static readonly string[] MountStatuses = { "Idle", "Parked", "Parking", "Guiding", "SlewToTarget", "FreeSlew", "ManualSlew", "Tracking", "Homing" };
+		private const int QuickCheckSeconds = 15;
+
+		/// <summary>
+		/// Checks the new firmware before OATControl confirms it: the version is the one built, the mount answers its
+		/// status and position queries, and it keeps answering for <see cref="QuickCheckSeconds"/> s without a restart.
+		/// No motors are moved. Returns null if all passed, otherwise what failed.
+		/// </summary>
+		private async Task<string> QuickCheckAsync(string address, OtaState after, CancellationToken token)
+		{
+			SetStatus("The new firmware runs. Checking it...");
+			string built = null;
+			try
+			{
+				var versionFile = System.IO.Path.Combine(_firmwareDir, "Version.h");
+				var match = System.Text.RegularExpressions.Regex.Match(System.IO.File.Exists(versionFile) ? System.IO.File.ReadAllText(versionFile) : "", @"#define\s+VERSION\s+""([^""]+)""");
+				built = match.Success ? match.Groups[1].Value : null;
+			}
+			catch (Exception ex)
+			{
+				AppendLog("Could not read Version.h: " + ex.Message);
+			}
+
+			var reported = await TrySendAsync(address, ":GVN#", token);
+			if (reported == null)
+			{
+				return "no reply to :GVN#";
+			}
+
+			if (built == null)
+			{
+				AppendLog("Quick check: no VERSION in Version.h, so the version is not checked.");
+			}
+			else if (!string.Equals(reported.TrimStart('v', 'V'), built.TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase))
+			{
+				return $"the mount reports version {reported}, the build is {built}";
+			}
+
+			// RA "HH:MM:SS" and DEC "sDD*MM'SS" (or "sDD*MM:SS").
+			var ra = await TrySendAsync(address, ":GR#", token) ?? "";
+			var dec = await TrySendAsync(address, ":GD#", token) ?? "";
+			if (!System.Text.RegularExpressions.Regex.IsMatch(ra, @"^\d\d:\d\d:\d\d$") || !System.Text.RegularExpressions.Regex.IsMatch(dec, @"^[+-]\d\d\*\d\d['':]\d\d$"))
+			{
+				return "no valid reply to the position queries (:GR#, :GD#)";
+			}
+
+			// A crash or restart in this time shows as a missing or wrong status reply, or a changed OTA state.
+			var until = DateTime.UtcNow.AddSeconds(QuickCheckSeconds);
+			while (DateTime.UtcNow < until)
+			{
+				SetStatus($"The new firmware runs. Checking it ({Math.Max(1, (int)Math.Ceiling((until - DateTime.UtcNow).TotalSeconds))} s)...");
+				var status = (await TrySendAsync(address, ":GX#", token))?.Split(',');
+				if (status == null || status.Length < 6 || !MountStatuses.Contains(status[0]))
+				{
+					return "no valid reply to :GX#";
+				}
+
+				await Task.Delay(1000, token);
+			}
+
+			var state = OtaState.Parse(await TrySendAsync(address, ":XGOTA#", token));
+			if (state == null || state.Slot != after.Slot || state.State != "PENDING_VERIFY" || !state.EndpointRunning)
+			{
+				return $"the OTA state changed to {state?.ToString() ?? "no reply"}";
+			}
+
+			return null;
+		}
+
+		/// <summary>
+		/// Uploads the built firmware, then confirms the new image after a quick check (QuickCheckAsync). If a check
+		/// fails, it waits for the firmware's own test, which confirms after 60 s of running with Wi-Fi and the OTA
+		/// endpoint up; a crash before a confirmation rolls back at the next reset. Returns true on success.
+		/// </summary>
+		private async Task<bool> FlashOverWifiAsync(string address, string password, PioEnvironment env, OtaState before, CancellationToken token)
+		{
+			var bin = System.IO.Path.Combine(_firmwareDir, ".pio", "build", env.Name, "firmware.bin");
+			if (!System.IO.File.Exists(bin))
+			{
+				SetStatus($"The build did not make {bin}.");
+				return false;
+			}
+
+			// The firmware refuses an update until the running image is confirmed. It runs and answers over Wi-Fi.
+			// Done only now, so a failed or cancelled build leaves the mount as it was.
+			if (before.State == "PENDING_VERIFY" || before.State == "UNDEFINED")
+			{
+				if (await TrySendAsync(address, ":XSOTA#", token) != "1")
+				{
+					SetStatus("The mount could not confirm its running firmware (:XSOTA#), which it needs before an update. Restart the mount and try again.");
+					return false;
+				}
+			}
+
+			SetStatus($"Flashing over Wi-Fi to {address}...");
+			AppendLog($"> POST firmware.bin ({new System.IO.FileInfo(bin).Length:N0} bytes) to http://{address}:{WifiOta.OtaPort}/ota");
+			const string rollbackNote = "New firmware confirms itself after a minute of running with Wi-Fi up; if it doesn't, the mount goes back to its old firmware at the next restart.";
+			string uploadFailure = null;
+			try
+			{
+				ShowProgress(0);
+				var rejected = await WifiOta.UploadAsync(address, password, bin, token, new Progress<double>(part => ShowProgress(part)));
+				if (rejected != null)
+				{
+					// The mount answered and refused: it keeps the firmware it has.
+					AppendLog(rejected);
+					SetStatus("The mount refused the firmware: " + rejected);
+					return false;
+				}
+			}
+			catch (Exception ex) when (!token.IsCancellationRequested)
+			{
+				// The mount may have taken the firmware and restarted before its answer arrived: the slot check below tells.
+				uploadFailure = ex is TaskCanceledException ? "no answer in time" : ex.GetBaseException().Message;
+				AppendLog("Upload failed: " + uploadFailure);
+			}
+			catch (Exception)
+			{
+				SetStatus("Cancelled during the upload. The mount may already have taken the new firmware. " + rollbackNote);
+				return false;
+			}
+
+			try
+			{
+				SetStatus("Waiting for the mount to restart with the new firmware...");
+				ShowProgress(null);
+				await Task.Delay(3000, token);
+				OtaState after = null;
+				var until = DateTime.UtcNow.AddSeconds(60);
+				while (after == null && DateTime.UtcNow < until)
+				{
+					after = OtaState.Parse(await TrySendAsync(address, ":XGOTA#", token));
+					if (after == null)
+					{
+						await Task.Delay(2000, token);
+					}
+				}
+
+				if (after == null)
+				{
+					SetStatus("The mount did not answer over Wi-Fi within a minute after flashing. " + rollbackNote);
+					return false;
+				}
+
+				if (after.Slot == before.Slot)
+				{
+					SetStatus(uploadFailure != null ? $"Flashing over Wi-Fi failed ({uploadFailure}). The mount still runs its old firmware."
+						: "The mount still runs its old firmware: the new firmware did not start, or it went back to the old one.");
+					return false;
+				}
+
+				if (!after.EndpointRunning)
+				{
+					// Then the firmware never confirms itself. For example a Configuration_local_<board>.hpp without OTA overrode the checked configuration.
+					SetStatus("The new firmware runs, but without Wi-Fi flashing (WIFI_OTA_ENABLED), so it can't confirm itself: the mount goes back to its old firmware at the next restart. Check the configuration, and any Configuration_local_<board>.hpp in the folder.");
+					return false;
+				}
+
+				// The firmware's own test only confirms after 60 s of uptime. Check the new firmware here and confirm it
+				// sooner. If a check fails, fall back to the firmware's own test below, which rolls back on a crash.
+				if (after.State == "PENDING_VERIFY")
+				{
+					var problem = await QuickCheckAsync(address, after, token);
+					if (problem != null)
+					{
+						AppendLog("Quick check: " + problem + ". Waiting for the firmware's own check instead.");
+					}
+					else if (await TrySendAsync(address, ":XSOTA#", token) == "1")
+					{
+						after = OtaState.Parse(await TrySendAsync(address, ":XGOTA#", token)) ?? after;
+					}
+					else
+					{
+						AppendLog("Quick check passed, but :XSOTA# did not confirm. Waiting for the firmware's own check instead.");
+					}
+				}
+
+				// Watch for the firmware's own confirmation, and for a crash that rolls back.
+				if (after.State != "VALID")
+				{
+					SetStatus("The new firmware runs. Waiting for it to confirm itself after a minute of running...");
+				}
+
+				until = DateTime.UtcNow.AddSeconds(90);
+				while (after.State != "VALID" && DateTime.UtcNow < until)
+				{
+					await Task.Delay(5000, token);
+					var state = OtaState.Parse(await TrySendAsync(address, ":XGOTA#", token));
+					if (state?.Slot == before.Slot)
+					{
+						SetStatus("The new firmware restarted before it confirmed itself, and the mount went back to its old firmware.");
+						return false;
+					}
+
+					after = state ?? after;
+				}
+
+				if (after.State != "VALID")
+				{
+					SetStatus($"The new firmware did not confirm itself (OTA state {after.State}). " + rollbackNote);
+					return false;
+				}
+
+				var version = await TrySendAsync(address, ":GVN#", token);
+				SetStatus(version != null ? $"Firmware {version} flashed over Wi-Fi and confirmed." : "Firmware flashed over Wi-Fi and confirmed.");
+				return true;
+			}
+			catch (OperationCanceledException)
+			{
+				SetStatus("Stopped waiting. The new firmware was sent to the mount. " + rollbackNote);
+				return false;
+			}
 		}
 
 		private void OnEnvChanged(object sender, SelectionChangedEventArgs e)
 		{
 			UpdateToolsPanel();
+			UpdateOtaControls();
+			StartOtaDiscovery();
 		}
 
 		/// <summary>Shows the flash tools download, sized for what is missing, while no usable PlatformIO was found.</summary>
@@ -984,12 +1437,17 @@ namespace OATControl
 			FolderButton.IsEnabled = !busy;
 			AllBranchesCheck.IsEnabled = !busy && !_loadingReleases;
 			EnvCombo.IsEnabled = !busy;
-			PortCombo.IsEnabled = !busy;
 			RefreshButton.IsEnabled = !busy;
 			FlashBackButton.IsEnabled = !busy && !_loadingReleases;
 			RestartButton.IsEnabled = !busy && !_loadingReleases;
 			CancelButton.IsEnabled = busy;
+			if (!busy)
+			{
+				FlashProgress.Visibility = Visibility.Collapsed;
+			}
+
 			UpdateToolsPanel();
+			UpdateOtaControls();
 		}
 
 		private void SetStatus(string text)
@@ -1000,11 +1458,41 @@ namespace OATControl
 
 		private void AppendLog(string line)
 		{
+			AppendLogText(line + Environment.NewLine);
+		}
+
+		/// <summary>Appends text without a line break, for output that arrives part of a line at a time.</summary>
+		private void AppendLogText(string text)
+		{
 			Dispatcher.BeginInvoke(new Action(() =>
 			{
-				LogText.AppendText(line + Environment.NewLine);
+				LogText.AppendText(text);
 				LogText.ScrollToEnd();
 			}));
+		}
+
+		/// <summary>Logs a line of PlatformIO output and shows a percentage from it, such as esptool's "Writing at 0x00010000... (5 %)".</summary>
+		private void AppendBuildLog(string line)
+		{
+			AppendLog(line);
+			var match = System.Text.RegularExpressions.Regex.Match(line, @"\((\d{1,3}) ?%\)");
+			if (match.Success)
+			{
+				Dispatcher.BeginInvoke(new Action(() => ShowProgress(int.Parse(match.Groups[1].Value) / 100.0)));
+			}
+		}
+
+		/// <summary>Shows the progress bar: a part done from 0 to 1, or null when only running. SetBusy(false) hides it.</summary>
+		private void ShowProgress(double? part)
+		{
+			if (!_busy)
+			{
+				return; // a late report after the operation ended
+			}
+
+			FlashProgress.Visibility = Visibility.Visible;
+			FlashProgress.IsIndeterminate = part == null;
+			FlashProgress.Value = part ?? 0;
 		}
 	}
 }

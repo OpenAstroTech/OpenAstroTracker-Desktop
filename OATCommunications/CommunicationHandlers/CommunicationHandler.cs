@@ -51,7 +51,11 @@ namespace OATCommunications.CommunicationHandlers
 		protected void StartJobsProcessor()
 		{
 			if (_logJobs) Log.WriteLine("COMMS: Start Jobs processor");
-			_jobs = new Queue<Job>();
+			lock (_jobsQueue)
+			{
+				_jobs = new Queue<Job>();
+				_jobsAvailable.Reset(); // StopJobsProcessor leaves it set, which would wake the new thread on an empty queue
+			}
 			_processJobs = true;
 			_jobsProcessorStopped.Reset();
 			_jobProcessingThread = new Thread(ProcessJobQueue);
