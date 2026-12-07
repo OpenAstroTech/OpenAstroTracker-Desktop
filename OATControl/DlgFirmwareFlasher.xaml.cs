@@ -33,6 +33,8 @@ namespace OATControl
 		private string _folderConfigDir; // the custom folder whose Configuration_local.hpp is in the editor; null while the wizard's is shown
 		private string _folderConfigSaved; // that file's content as last read or written
 		private string _wizardWritten; // the wizard configuration a build here wrote into a folder that had none
+		private string _userConfig; // the configuration edited or opened here, used instead of the wizard's; null while the wizard's is used
+		private bool _settingConfigText; // ConfigText is set by code, not edited
 		private bool _askingToSave;
 		private string _pio; // the pio.exe to build with; null until a usable one is found or installed
 		private bool _pioSearched;
@@ -51,6 +53,7 @@ namespace OATControl
 			_selectZipUrl = update?.DownloadUrl;
 			InitializeComponent();
 			Closing += OnClosing;
+			Closed += (s, e) => SaveState(); // edits to the configuration
 			Loaded += OnLoaded;
 			StepTitleText.Text = "Loading the configuration steps...";
 			BackButton.IsEnabled = RestartButton.IsEnabled = false;
@@ -97,6 +100,7 @@ namespace OATControl
 				}
 
 				var state = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(StateFile));
+				_userConfig = (string)state["config"];
 				try
 				{
 					if (state["answers"] is Newtonsoft.Json.Linq.JArray answers)
@@ -130,6 +134,11 @@ namespace OATControl
 
 		private void SaveState()
 		{
+			if (_wizard == null)
+			{
+				return; // closed before the steps were loaded: nothing was restored or changed
+			}
+
 			try
 			{
 				var state = new Newtonsoft.Json.Linq.JObject
@@ -138,6 +147,7 @@ namespace OATControl
 					["folder"] = _downloadedRelease?.LocalPath,
 					["ota"] = OtaCheck.IsChecked == true,
 					["otaAddress"] = OtaAddressBox.Text.Trim(),
+					["config"] = _userConfig,
 				};
 				System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(StateFile));
 				System.IO.File.WriteAllText(StateFile, state.ToString());
@@ -152,7 +162,7 @@ namespace OATControl
 		{
 			SaveState();
 			RefreshAnswers();
-			if (_wizard.IsComplete)
+			if (_wizard.IsComplete || _userConfig != null)
 			{
 				ShowFlashPage();
 				return;
@@ -248,8 +258,115 @@ namespace OATControl
 				return;
 			}
 
-			_wizard.GoBack();
+			// Skipped part way: back to the step that was skipped, not the one before it.
+			var skipped = !_wizard.IsComplete;
+			if (!DiscardUserConfig("Discard your changes to the configuration and go back to the wizard?"))
+			{
+				return;
+			}
+
+			if (!skipped)
+			{
+				_wizard.GoBack();
+			}
+
 			ShowStep();
+		}
+
+		/// <summary>Asks before the configuration edited or opened here is lost; true when there is none or it may go.</summary>
+		private bool DiscardUserConfig(string question)
+		{
+			if (_userConfig == null)
+			{
+				return true;
+			}
+
+			// A folder's own file is shown instead: the user config is not visible there, so don't ask about it.
+			if (_folderConfigDir == null && MessageBox.Show(this, question, "Firmware", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+			{
+				return false;
+			}
+
+			_userConfig = null;
+			return true;
+		}
+
+		private string OpenConfigFile()
+		{
+			var dlg = new OpenFileDialog { Title = "Open Configuration_local.hpp", Filter = "C++ header (*.hpp;*.h)|*.hpp;*.h|All files (*.*)|*.*" };
+			if (dlg.ShowDialog(this) != true)
+			{
+				return null;
+			}
+
+			try
+			{
+				return System.IO.File.ReadAllText(dlg.FileName);
+			}
+			catch (Exception ex)
+			{
+				MessageBox.Show(this, "Could not read the file: " + ex.Message, "Firmware", MessageBoxButton.OK, MessageBoxImage.Error);
+				return null;
+			}
+		}
+
+		private void OnUseOwnConfig(object sender, RoutedEventArgs e)
+		{
+			if (_busy || _wizard == null)
+			{
+				return;
+			}
+
+			var content = OpenConfigFile();
+			if (content != null)
+			{
+				_userConfig = content;
+				ShowStep();
+				if (_folderConfigDir != null)
+				{
+					// A folder with its own file shows that file: the opened one becomes an unsaved edit of it, as with Open...
+					ConfigText.Text = content;
+					SelectEnvironmentForBoard();
+				}
+			}
+		}
+
+		private void OnOpenConfig(object sender, RoutedEventArgs e)
+		{
+			if (_busy)
+			{
+				return;
+			}
+
+			var content = OpenConfigFile();
+			if (content != null)
+			{
+				ConfigText.Text = content; // an edit: of the folder's file, or the configuration used instead of the wizard's
+				SelectEnvironmentForBoard();
+			}
+		}
+
+		private void OnConfigTextChanged(object sender, TextChangedEventArgs e)
+		{
+			if (_settingConfigText || _wizard == null)
+			{
+				return;
+			}
+
+			if (_folderConfigDir == null) // edits of a folder's own file are tracked by ConfigDirty
+			{
+				// Edited back to the wizard's text: follow the answers again.
+				_userConfig = _wizard.IsComplete && ConfigText.Text == _wizard.GenerateFileContent() ? null : ConfigText.Text;
+				UpdateConfigTitle();
+			}
+
+			// A changed #define BOARD selects its board, once the name is complete (matches a board).
+			var board = ConfigBoard();
+			var environments = EnvCombo.ItemsSource as List<PioEnvironment>;
+			if (board != null && (EnvCombo.SelectedItem as PioEnvironment)?.Board != board && environments?.Any(env => env.Board == board) == true)
+			{
+				SelectEnvironmentForBoard();
+			}
 		}
 
 		private void OnRestart(object sender, RoutedEventArgs e)
@@ -259,12 +376,20 @@ namespace OATControl
 				return;
 			}
 
-			if (_wizard.CanGoBack && MessageBox.Show(this, "Discard your answers and start the configuration again?", "Firmware",
+			if (_userConfig != null && _folderConfigDir == null)
+			{
+				if (!DiscardUserConfig("Discard your answers and your changes to the configuration, and start the configuration again?"))
+				{
+					return;
+				}
+			}
+			else if (_wizard.CanGoBack && MessageBox.Show(this, "Discard your answers and start the configuration again?", "Firmware",
 				MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
 			{
 				return;
 			}
 
+			_userConfig = null; // not shown while a folder's own file is: nothing to ask about
 			_wizard = new FirmwareConfigWizard(_steps);
 			ShowStep();
 		}
@@ -316,15 +441,23 @@ namespace OATControl
 		{
 			_folderConfigDir = folderDir;
 			_folderConfigSaved = folderContent;
-			var text = folderContent ?? (_wizard.IsComplete ? _wizard.GenerateFileContent() : ""); // also called while the wizard page is still up
+			var text = folderContent ?? _userConfig ?? (_wizard.IsComplete ? _wizard.GenerateFileContent() : ""); // also called while the wizard page is still up
 			if (ConfigText.Text != text)
 			{
+				_settingConfigText = true;
 				ConfigText.Text = text;
+				_settingConfigText = false;
 			}
 
-			ConfigText.IsReadOnly = folderDir == null;
-			ConfigTitleText.Text = folderDir == null ? "Configuration_local.hpp" : "Configuration_local.hpp (from the folder, editable)";
-			SaveConfigButton.Visibility = UseWizardButton.Visibility = folderDir == null ? Visibility.Collapsed : Visibility.Visible;
+			UpdateConfigTitle();
+		}
+
+		private void UpdateConfigTitle()
+		{
+			ConfigTitleText.Text = _folderConfigDir != null ? "Configuration_local.hpp (from the folder, editable)"
+				: _userConfig != null ? "Configuration_local.hpp (your own, editable)" : "Configuration_local.hpp (from the wizard, editable)";
+			SaveConfigButton.Visibility = _folderConfigDir != null ? Visibility.Visible : Visibility.Collapsed;
+			UseWizardButton.Visibility = (_folderConfigDir != null || _userConfig != null) && _wizard.IsComplete ? Visibility.Visible : Visibility.Collapsed;
 		}
 
 		private bool SaveFolderConfig()
@@ -365,7 +498,13 @@ namespace OATControl
 
 		private void OnUseWizardConfig(object sender, RoutedEventArgs e)
 		{
+			if (_busy)
+			{
+				return;
+			}
+
 			// Only fills the editor; the folder's file changes on Save or a build.
+			_userConfig = null;
 			ConfigText.Text = _wizard.GenerateFileContent();
 			SelectEnvironmentForBoard();
 		}
@@ -375,8 +514,8 @@ namespace OATControl
 			WizardPage.Visibility = Visibility.Collapsed;
 			FlashPage.Visibility = Visibility.Visible;
 			UpdateConfigView();
-			var wizardContent = _wizard.GenerateFileContent();
-			if (_folderConfigDir != null && _wizardWritten != null && ConfigText.Text == _wizardWritten && wizardContent != _wizardWritten)
+			var wizardContent = _wizard.IsComplete ? _wizard.GenerateFileContent() : null;
+			if (_folderConfigDir != null && _wizardWritten != null && wizardContent != null && ConfigText.Text == _wizardWritten && wizardContent != _wizardWritten)
 			{
 				// The folder's file is the wizard configuration a build here wrote, unedited: follow the changed answers.
 				ConfigText.Text = _wizardWritten = wizardContent;
@@ -506,7 +645,8 @@ namespace OATControl
 			}
 
 			var stable = releases.Where(r => !r.IsPrerelease).ToList();
-			var wanted = _autoSelectedFwVersion == "O" ? stable.FirstOrDefault(r => r.Name.Contains("1.11.")) : null;
+			// The answer doesn't apply to a configuration of the user's own.
+			var wanted = _autoSelectedFwVersion == "O" && _userConfig == null ? stable.FirstOrDefault(r => r.Name.Contains("1.11.")) : null;
 			ReleaseCombo.SelectedItem = wanted ?? stable.FirstOrDefault(); // never an unreleased version automatically
 		}
 
@@ -647,16 +787,21 @@ namespace OATControl
 
 		private void SelectEnvironmentForBoard()
 		{
-			var board = _wizard.GetChosenDefineValue("board");
-			if (_folderConfigDir != null)
-			{
-				// The folder's configuration decides, not the wizard answers.
-				var match = System.Text.RegularExpressions.Regex.Match(ConfigText.Text, @"^[ \t]*#define[ \t]+BOARD[ \t]+(\w+)", System.Text.RegularExpressions.RegexOptions.Multiline);
-				board = match.Success ? match.Groups[1].Value : null;
-			}
-
+			var board = ConfigBoard();
 			var environments = EnvCombo.ItemsSource as List<PioEnvironment>;
 			EnvCombo.SelectedItem = environments?.FirstOrDefault(env => env.Board == board);
+		}
+
+		/// <summary>The BOARD of the configuration in the editor: the wizard's answer, or the define in a folder's or the user's own text.</summary>
+		private string ConfigBoard()
+		{
+			if (_folderConfigDir == null && _userConfig == null)
+			{
+				return _wizard.GetChosenDefineValue("board");
+			}
+
+			var match = System.Text.RegularExpressions.Regex.Match(ConfigText.Text, @"^[ \t]*#define[ \t]+BOARD[ \t]+(\w+)", System.Text.RegularExpressions.RegexOptions.Multiline);
+			return match.Success ? match.Groups[1].Value : null;
 		}
 
 		private async void OnRefreshPorts(object sender, RoutedEventArgs e)
@@ -742,8 +887,8 @@ namespace OATControl
 			}
 
 			// A custom folder's own Configuration_local.hpp is used as is, with any edits made here; the wizard's
-			// configuration is only written to a folder that has none.
-			var content = _wizard.GenerateFileContent();
+			// configuration (or the user's own) is only written to a folder that has none.
+			var content = _userConfig ?? _wizard.GenerateFileContent();
 			var custom = _downloadedRelease?.LocalPath != null;
 			var writeConfig = true;
 			if (custom)
@@ -788,7 +933,7 @@ namespace OATControl
 			}
 
 			// Not checked for a folder's own configuration: a Configuration_local_<board>.hpp there can override it.
-			var board = _wizard.GetChosenDefineValue("board");
+			var board = ConfigBoard();
 			if (_folderConfigDir == null && board != null && env.Board != null && board != env.Board)
 			{
 				SetStatus($"Board '{env.Name}' does not match the configuration ({board}); the firmware would refuse to build.");
@@ -835,7 +980,7 @@ namespace OATControl
 					FirmwareBuilder.WriteConfiguration(_firmwareDir, content);
 					if (custom)
 					{
-						if (_folderConfigDir == null)
+						if (_folderConfigDir == null && _userConfig == null)
 						{
 							_wizardWritten = content;
 						}
@@ -1441,6 +1586,7 @@ namespace OATControl
 			FlashBackButton.IsEnabled = !busy && !_loadingReleases;
 			RestartButton.IsEnabled = !busy && !_loadingReleases;
 			CancelButton.IsEnabled = busy;
+			ConfigText.IsReadOnly = busy; // the build uses the text as it was when it started
 			if (!busy)
 			{
 				FlashProgress.Visibility = Visibility.Collapsed;

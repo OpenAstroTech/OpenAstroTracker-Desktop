@@ -143,3 +143,15 @@ Uses the ESP32 OTA endpoint from firmware PR [#336](https://github.com/OpenAstro
 4. **Verified:** OATControl builds. A harness against the built exe and a fake mount (Python, following the PR's code) passed 29 checks: config parsing, `:XGOTA#` parsing, the password probe, wrong password (401), non-image (400), upload, restart into the other slot, refusal before confirmation, confirmation. Removing `ExpectContinue = false` made the upload checks fail (417), so the test catches it.
 5. **Adversarial review:** 7 findings, all fixed (early confirmation, confirming an image without the endpoint, wrong password hidden by the closed connection, misleading "Cancelled", confirming before the build, unsafe OTA states, "confirmed" without a check).
 6. **Tested on hardware (Fabian, 2026-12-01):** Wi-Fi flashing, discovery and the quick check work on a real ESP32 with the PR firmware.
+
+## Own configuration (built 2026-12-07)
+
+A user reported that the flasher's configuration could only be changed through a custom firmware folder.
+
+1. **Editor:** the Configuration_local.hpp editor on the flash page can always be edited. Edited text replaces the wizard's configuration; the title shows "your own". Text edited back to the wizard's output follows the wizard answers again. The editor is read-only while a download or build runs.
+2. **Open...:** loads a file into the editor (for a folder with its own file, as an unsaved edit of that file).
+3. **Use My Own Config...:** on every wizard step. It opens a file and goes to the flash page without finishing the wizard. Back then returns to the skipped step.
+4. **Use Wizard Config:** discards the edits. Back and Redo Config ask first, except while a folder's own file is shown (the own configuration is not visible then; Redo Config still asks about the answers).
+5. **Saved:** the text is saved as `config` in `FirmwareConfig.json` and restored.
+6. **Board and release:** the board is read from `#define BOARD` in the text, and a typed change selects that board. The wizard's "V1.11" answer no longer selects the release while an own configuration is used.
+7. **Verified:** a harness that opens the real dialog passed 25 checks (skip, edit, save and restore, reset). Removing the skip condition made 6 checks fail. Two adversarial reviews: 8 findings, 6 fixed fully. Not fixed: unsaved edits of a folder's file cause no question on Back or Redo Config (they stay in the editor and are asked about on close); after a build writes the own configuration into a folder, later edits of the folder's file are not copied back into it, so selecting a release again shows the own configuration as it was before the build.
