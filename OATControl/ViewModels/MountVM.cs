@@ -2818,7 +2818,8 @@ namespace OATControl.ViewModels
                 }
                 else
                 {
-                    message = "Unable to open the connection.";
+                    var error = (_commHandler as OATCommunications.CommunicationHandlers.CommunicationHandler)?.LastError;
+                    message = error == null ? "Unable to open the connection." : "Unable to open the connection. " + error;
                     failed = true;
                 }
             }

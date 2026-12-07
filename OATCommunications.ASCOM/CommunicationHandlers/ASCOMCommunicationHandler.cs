@@ -137,6 +137,7 @@ namespace OATCommunications.CommunicationHandlers
 			catch (Exception ex)
 			{
 				Log.WriteLine($"ASCOM: Failed to connect: {ex.Message}");
+				LastError = ex.Message;
 				return false;
 			}
 			if (!Connected)

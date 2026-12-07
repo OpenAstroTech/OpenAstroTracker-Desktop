@@ -43,6 +43,11 @@ namespace OATCommunications.CommunicationHandlers
 
 		public bool IsLoggingEnabled { get { return _logJobs; } }
 
+		/// <summary>
+		/// Why the last Connect() failed, for the user. Null if not known.
+		/// </summary>
+		public string LastError { get; protected set; }
+
 		public void EnableLogging(bool state)
 		{
 			_logJobs = state;

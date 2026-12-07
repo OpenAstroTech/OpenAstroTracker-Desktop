@@ -468,10 +468,10 @@ namespace ASCOM.OpenAstroTracker
 					}
 				}
 
-				// Not while locked: an open message box would block the other clients.
+				// Not a message box: it would block the client's call until somebody closes it. The client gets the message.
 				if (wifiError != null)
 				{
-					MessageBox.Show(wifiError, "Wi-Fi connection failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+					throw new ASCOM.NotConnectedException(wifiError);
 				}
 			}
 
