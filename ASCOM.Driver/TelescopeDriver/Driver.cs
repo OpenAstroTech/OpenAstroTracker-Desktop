@@ -329,13 +329,9 @@ namespace ASCOM.OpenAstroTracker
 		{
 			get
 			{
-				LogMessage(LoggingFlags.Scope, "AtHome Get, query mount");
-				var cmdResult = CommandString(":GX#,#");
-				LogMessage(LoggingFlags.Scope, "AtHome Get, mount replied " + cmdResult);
-				var result = cmdResult.Split(',');
-				if (result.Length < 4)
+				var result = GetMountStatusFields("AtHome");
+				if (result == null)
 				{
-					LogMessage(LoggingFlags.Scope, $"AtHome Get - unexpected response (expected 4+ fields, got {result.Length}): '{cmdResult}'");
 					return false;
 				}
 				var atHome = result[2] == "0" && result[3] == "0";
@@ -833,17 +829,19 @@ namespace ASCOM.OpenAstroTracker
 		{
 			get
 			{
-				// Read once to avoid multiple serial round-trips and to keep the comparison consistent.
-				double lst = SiderealTime;
-				double ra = RightAscension;
+				// SideOfPier is the pointing state, which only changes when the mount flips during a slew, not when
+				// the target crosses the meridian. The firmware flips by turning DEC through the pole, so the sign
+				// of the DEC stepper position (field 3 of :GX#) is the pointing state, in both hemispheres:
+				// positive = not flipped = pierWest, negative = flipped = pierEast, zero = at the pole.
+				var fields = GetMountStatusFields("SideOfPier");
+				if (fields == null || !long.TryParse(fields[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out long decSteps))
+				{
+					LogMessage(LoggingFlags.Scope, "SideOfPier Get - DEC steps not readable => pierUnknown");
+					return PierSide.pierUnknown;
+				}
 
-				// Compute how far the RA is ahead of the LST, wrapping correctly around 0h/24h.
-				// hourAngle > 0 means the object has already crossed the meridian (telescope pointing west = pier east).
-				// hourAngle in [0, 12): pier east.  hourAngle in [12, 24): pier west.
-				double hourAngle = (lst - ra + 24.0) % 24.0;
-				PierSide retVal = hourAngle < 12.0 ? PierSide.pierEast : PierSide.pierWest;
-
-				LogMessage(LoggingFlags.Scope, $"SideOfPier Get => {Enum.GetName(typeof(PierSide), retVal)} (LST={lst:0.000}, RA={ra:0.000}, HA={hourAngle:0.000})");
+				PierSide retVal = decSteps > 0 ? PierSide.pierWest : decSteps < 0 ? PierSide.pierEast : PierSide.pierUnknown;
+				LogMessage(LoggingFlags.Scope, $"SideOfPier Get => {Enum.GetName(typeof(PierSide), retVal)} (DEC steps={decSteps})");
 				return retVal;
 			}
 			set
@@ -1395,6 +1393,41 @@ namespace ASCOM.OpenAstroTracker
 		{
 			if (!IsConnected)
 				throw new NotConnectedException(message);
+		}
+
+		/// <summary>
+		/// Reads the mount status (:GX#) and returns its comma-separated fields, or null when the reply has fewer than 4 fields.
+		/// Throws when the driver is not connected or the mount does not answer, so a dead link is an error and not a position.
+		/// </summary>
+		private string[] GetMountStatusFields(string caller)
+		{
+			CheckConnected(caller);
+			string cmdResult;
+			try
+			{
+				// Not CommandString: it hides every failure behind the "255" sentinel.
+				cmdResult = SharedResources.SendMessage(":GX#,#");
+			}
+			catch (NotConnectedException)
+			{
+				throw;
+			}
+			catch (Exception ex)
+			{
+				LogMessage(LoggingFlags.Scope, $"{caller} Get - :GX# failed: {ex.Message}");
+				throw new ASCOM.DriverException($"{caller} - no response from mount to :GX#", ex);
+			}
+
+			LogMessage(LoggingFlags.Scope, $"{caller} Get, :GX# replied '{cmdResult}'");
+
+			var fields = cmdResult.Split(',');
+			if (fields.Length < 4)
+			{
+				LogMessage(LoggingFlags.Scope, $"{caller} Get - unexpected :GX# response (expected 4+ fields, got {fields.Length})");
+				return null;
+			}
+
+			return fields;
 		}
 
 		private int PollUntilZero(string command, int timeoutSeconds = 60)
