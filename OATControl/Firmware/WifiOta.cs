@@ -134,14 +134,21 @@ namespace OATControl.Firmware
 		}
 
 		/// <summary>
-		/// Checks the password without changing anything: the firmware checks the password first (401), then refuses
-		/// an empty image (400). A wrong password during a real upload is hard to see, because the firmware closes
-		/// the connection while the image is still being sent. Returns null if the password is right, otherwise the error.
+		/// Checks the password and the motors without changing anything: the firmware checks the password first (401),
+		/// then refuses while any motor runs, tracking included (409), then refuses an empty image (400). A refusal
+		/// during a real upload is hard to see, because the firmware closes the connection while the image is still
+		/// being sent. Returns null if the mount would take an update (it refuses only the empty image, 400), otherwise
+		/// the error, for example 401 or 409.
 		/// </summary>
 		public static async Task<string> CheckPasswordAsync(string host, string password, CancellationToken token)
 		{
-			var error = await PostAsync(host, password, new byte[0], token).ConfigureAwait(false);
-			return error != null && error.StartsWith("401") ? error : null;
+			// The shared client waits minutes for an upload; an empty POST answers at once or not at all.
+			using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+			{
+				timeout.CancelAfter(TimeSpan.FromSeconds(10));
+				var error = await PostAsync(host, password, new byte[0], timeout.Token).ConfigureAwait(false);
+				return error != null && !error.StartsWith("400") ? error : null;
+			}
 		}
 
 		private static async Task<string> PostAsync(string host, string password, byte[] image, CancellationToken token, IProgress<double> progress = null)
@@ -149,6 +156,8 @@ namespace OATControl.Firmware
 			using (var request = new HttpRequestMessage(HttpMethod.Post, $"http://{host}:{OtaPort}/ota"))
 			{
 				request.Headers.ExpectContinue = false; // the firmware's HTTP server doesn't answer "100 Continue"
+				// The firmware closes the connection after a refusal; a reused connection then fails at once.
+				request.Headers.ConnectionClose = true;
 				request.Headers.TryAddWithoutValidation("X-OTA-Password", password);
 				// Small chunks, so the progress follows what goes onto the network. Seekable, so Content-Length is sent.
 				request.Content = new StreamContent(new ProgressStream(image, progress), 4096);

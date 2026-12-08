@@ -34,6 +34,7 @@ namespace OATControl
 		private string _folderConfigSaved; // that file's content as last read or written
 		private string _wizardWritten; // the wizard configuration a build here wrote into a folder that had none
 		private bool _askingToSave;
+		private bool _parkBeforeOta; // the user's answer in the check before a Wi-Fi flash
 		private string _pio; // the pio.exe to build with; null until a usable one is found or installed
 		private bool _pioSearched;
 		private Task<string> _pioSearch; // started once; a second ShowFlashPage awaits the same search
@@ -807,7 +808,7 @@ namespace OATControl
 				}
 
 				// The firmware asks to disconnect control clients; the mount restarts after the update.
-				if (!DisconnectMount("OATControl is connected to the mount. Disconnect from the mount now?\n\nThe mount restarts with the new firmware. Park it and stop tracking first.",
+				if (!DisconnectMount("OATControl is connected to the mount. Disconnect from the mount now?\n\nThe mount stops tracking and restarts with the new firmware.",
 					"OATControl is connected to the mount. Disconnect first: the mount restarts with the new firmware."))
 				{
 					return;
@@ -1071,11 +1072,36 @@ namespace OATControl
 				return null;
 			}
 
-			if (wrongPassword != null)
+			if (wrongPassword != null && wrongPassword.StartsWith("409"))
+			{
+				// Not stopped now: a failed or cancelled build leaves the mount tracking.
+				AppendLog(wrongPassword);
+				AppendLog("The mount is tracking or moving. OATControl stops all motors after the build, just before the upload.");
+			}
+			else if (wrongPassword != null)
 			{
 				AppendLog(wrongPassword);
-				SetStatus("The mount refused the WIFI_OTA_PASSWORD of the configuration. It must be the same as in the firmware on the mount.");
+				SetStatus(wrongPassword.StartsWith("401")
+					? "The mount refused the WIFI_OTA_PASSWORD of the configuration. It must be the same as in the firmware on the mount."
+					: "The mount refused a Wi-Fi update: " + wrongPassword);
 				return null;
+			}
+
+			// The firmware doesn't keep the position over a restart: it starts as if the mount is at home.
+			_parkBeforeOta = false;
+			var status = (await TrySendAsync(address, ":GX#", token))?.Split(',')[0];
+			if (status != "Parked") // also without a reply: the user decides
+			{
+				var answer = MessageBox.Show(this, "Park the mount before the update?\n\nThe new firmware starts as if the mount is at its park position, as after a power-off.\n\n" +
+					"Yes: after the build, OATControl parks the mount (the same as Park in the main window).\nNo: OATControl only stops tracking and all motors.",
+					"Firmware", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Yes);
+				if (answer == MessageBoxResult.Cancel || answer == MessageBoxResult.None)
+				{
+					SetStatus("Cancelled.");
+					return null;
+				}
+
+				_parkBeforeOta = answer == MessageBoxResult.Yes;
 			}
 
 			return state;
@@ -1150,6 +1176,133 @@ namespace OATControl
 			return null;
 		}
 
+		/// <summary>Parks the mount with :hP# and waits until it reports Parked. Returns false after telling the user why not.</summary>
+		private async Task<bool> ParkForOtaAsync(string address, CancellationToken token)
+		{
+			SetStatus("Parking the mount...");
+			await TrySendAsync(address, ":hP#", token); // no reply: the log shows "(no reply)"
+			var until = DateTime.UtcNow.AddMinutes(5);
+			var started = false;
+			var sentAgain = false;
+			string last = null;
+			try
+			{
+				while (DateTime.UtcNow < until)
+				{
+					await Task.Delay(1000, token);
+					string reply;
+					try
+					{
+						reply = await WifiOta.SendCommandAsync(address, ":GX#", token);
+					}
+					catch (Exception ex) when (!token.IsCancellationRequested)
+					{
+						reply = "(" + ex.Message + ")";
+					}
+
+					if (reply != last)
+					{
+						AppendLog($":GX# -> {reply ?? "(no reply)"}");
+						last = reply;
+					}
+
+					var status = reply?.Split(',')[0];
+					if (status == "Parked")
+					{
+						return true;
+					}
+
+					if (status == "Parking")
+					{
+						started = true;
+						continue;
+					}
+
+					if (!MountStatuses.Contains(status))
+					{
+						continue; // no reply, an error or a garbled reply: one bad read must not stop the park
+					}
+
+					if (!started && !sentAgain)
+					{
+						// The command may not have arrived: :hP# has no reply to tell.
+						AppendLog("The mount did not start parking. Sending :hP# again.");
+						await TrySendAsync(address, ":hP#", token);
+						sentAgain = true;
+						continue;
+					}
+
+					SetStatus(started ? $"Parking stopped (mount status {status}). The firmware was not flashed. Park the mount and flash again."
+						: $"The mount did not start parking (mount status {status}). The firmware was not flashed.");
+					return false;
+				}
+			}
+			catch (OperationCanceledException)
+			{
+				SetStatus("Cancelled. The firmware was not flashed. The mount may still be moving to its park position.");
+				return false;
+			}
+
+			SetStatus("The mount did not report Parked in 5 minutes. The firmware was not flashed.");
+			return false;
+		}
+
+		/// <summary>
+		/// Stops all motors with :Q# if the mount refuses an update because a motor runs (409), then waits until it
+		/// accepts one. Returns false after telling the user why not.
+		/// </summary>
+		private async Task<bool> StopMotorsForOtaAsync(string address, string password, CancellationToken token)
+		{
+			var until = DateTime.UtcNow.AddSeconds(15);
+			var nextStop = DateTime.MinValue;
+			while (true)
+			{
+				string refused;
+				try
+				{
+					refused = await WifiOta.CheckPasswordAsync(address, password, token);
+				}
+				catch (Exception ex) when (!token.IsCancellationRequested)
+				{
+					var reason = ex is TaskCanceledException ? "no answer in time" : ex.GetBaseException().Message;
+					SetStatus($"Can't reach the Wi-Fi flash endpoint at {address}:{WifiOta.OtaPort} ({reason}).");
+					return false;
+				}
+
+				if (refused == null)
+				{
+					return true;
+				}
+
+				if (!refused.StartsWith("409"))
+				{
+					// For example the password was changed on the mount since the check before the build.
+					AppendLog(refused);
+					SetStatus("The mount refused the firmware: " + refused);
+					return false;
+				}
+
+				if (DateTime.UtcNow > until)
+				{
+					AppendLog(refused);
+					SetStatus("The mount did not stop its motors. Stop tracking and any slew, then flash again.");
+					return false;
+				}
+
+				if (DateTime.UtcNow >= nextStop)
+				{
+					// Sent again every few seconds, in case it didn't arrive. It has no reply: the log shows "(no reply)".
+					SetStatus("Stopping tracking and all motors of the mount...");
+					await TrySendAsync(address, ":Q#", token);
+					nextStop = DateTime.UtcNow.AddSeconds(4);
+				}
+				else
+				{
+					await Task.Delay(500, token);
+				}
+			}
+		}
+
 		/// <summary>
 		/// Uploads the built firmware, then confirms the new image after a quick check (QuickCheckAsync). If a check
 		/// fails, it waits for the firmware's own test, which confirms after 60 s of running with Wi-Fi and the OTA
@@ -1161,6 +1314,17 @@ namespace OATControl
 			if (!System.IO.File.Exists(bin))
 			{
 				SetStatus($"The build did not make {bin}.");
+				return false;
+			}
+
+			if (_parkBeforeOta && !await ParkForOtaAsync(address, token))
+			{
+				return false;
+			}
+
+			// The firmware takes an update only while all motors are stopped, tracking included.
+			if (!await StopMotorsForOtaAsync(address, password, token))
+			{
 				return false;
 			}
 
@@ -1196,6 +1360,29 @@ namespace OATControl
 				// The mount may have taken the firmware and restarted before its answer arrived: the slot check below tells.
 				uploadFailure = ex is TaskCanceledException ? "no answer in time" : ex.GetBaseException().Message;
 				AppendLog("Upload failed: " + uploadFailure);
+
+				// The firmware refuses in the middle of the image if a motor starts, for example from another client.
+				string refused = null;
+				try
+				{
+					refused = await WifiOta.CheckPasswordAsync(address, password, token);
+				}
+				catch (Exception) when (!token.IsCancellationRequested)
+				{
+					// No answer: the mount may be restarting with the new firmware. The slot check below tells.
+				}
+
+				if (refused != null && refused.StartsWith("409"))
+				{
+					// The new firmware may already run and track (TRACK_ON_BOOT): then the slot changed, and the check below tells.
+					var now = OtaState.Parse(await TrySendAsync(address, ":XGOTA#", token));
+					if (now != null && now.Slot == before.Slot)
+					{
+						AppendLog(refused);
+						SetStatus("A motor of the mount started during the upload (another client may control it). The mount keeps its old firmware. Stop it and flash again.");
+						return false;
+					}
+				}
 			}
 			catch (Exception)
 			{
