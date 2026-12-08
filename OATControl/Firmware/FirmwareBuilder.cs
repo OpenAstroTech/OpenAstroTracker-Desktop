@@ -346,7 +346,7 @@ namespace OATControl.Firmware
 		}
 
 		/// <summary>Builds the firmware and, if <paramref name="uploadPort"/> is set, uploads it to the board.</summary>
-		public static Task<int> BuildAsync(string pio, string firmwareDir, PioEnvironment env, string uploadPort, Action<string> log, CancellationToken token)
+		public static Task<int> BuildAsync(string pio, string firmwareDir, PioEnvironment env, string uploadPort, Action<string> log, CancellationToken token, Action<string> logPartial = null)
 		{
 			var args = $"run --environment {env.Name} --project-dir {QuoteArgument(firmwareDir)}";
 			if (!string.IsNullOrEmpty(uploadPort))
@@ -366,7 +366,7 @@ namespace OATControl.Firmware
 			}
 
 			log($"> pio {args}");
-			return RunAsync(pio, args, environment, log, log, token);
+			return RunAsync(pio, args, environment, log, log, token, logPartial);
 		}
 
 		/// <summary>Quotes a path for a command line; a trailing backslash is doubled so it doesn't escape the closing quote (D:\).</summary>
@@ -393,7 +393,92 @@ namespace OATControl.Firmware
 			}
 		}
 
-		internal static Task<int> RunAsync(string exe, string args, IDictionary<string, string> environment, Action<string> stdout, Action<string> stderr, CancellationToken token)
+		/// <summary>
+		/// Reads a process stream and calls <paramref name="line"/> for each line (ended by \n, \r or \r\n, like
+		/// BeginOutputReadLine). With <paramref name="partial"/>, an unfinished line is passed on after 300 ms without new
+		/// output, such as esptool's "Connecting....." while it waits for the boot button; the rest of that line then
+		/// also goes to <paramref name="partial"/>, ending with a line break.
+		/// </summary>
+		private static async Task PumpAsync(StreamReader reader, Action<string> line, Action<string> partial)
+		{
+			var buffer = new char[512];
+			var current = new StringBuilder();
+			var shown = 0; // characters of the current line already passed to partial
+			var afterCr = false;
+			Task<int> read = null;
+
+			// A failing callback must not stop the reading: the child would block on a full pipe and never exit.
+			void Call(Action<string> callback, string text)
+			{
+				try
+				{
+					callback?.Invoke(text);
+				}
+				catch (Exception)
+				{
+				}
+			}
+
+			void EndLine()
+			{
+				if (shown == 0)
+				{
+					Call(line, current.ToString());
+				}
+				else
+				{
+					Call(partial, current.ToString(shown, current.Length - shown) + Environment.NewLine);
+				}
+
+				current.Clear();
+				shown = 0;
+			}
+
+			while (true)
+			{
+				read = read ?? reader.ReadAsync(buffer, 0, buffer.Length);
+				if (partial != null && current.Length > shown && await Task.WhenAny(read, Task.Delay(300)).ConfigureAwait(false) != read)
+				{
+					Call(partial, current.ToString(shown, current.Length - shown));
+					shown = current.Length;
+					continue; // keep waiting for the same read
+				}
+
+				var count = await read.ConfigureAwait(false);
+				read = null;
+				if (count == 0)
+				{
+					break;
+				}
+
+				for (int i = 0; i < count; i++)
+				{
+					var c = buffer[i];
+					if (c == '\n' && afterCr)
+					{
+						afterCr = false; // the \n of \r\n
+						continue;
+					}
+
+					afterCr = c == '\r';
+					if (c == '\r' || c == '\n')
+					{
+						EndLine();
+					}
+					else
+					{
+						current.Append(c);
+					}
+				}
+			}
+
+			if (current.Length > 0 || shown > 0)
+			{
+				EndLine();
+			}
+		}
+
+		internal static Task<int> RunAsync(string exe, string args, IDictionary<string, string> environment, Action<string> stdout, Action<string> stderr, CancellationToken token, Action<string> stdoutPartial = null)
 		{
 			var psi = new ProcessStartInfo(exe, args)
 			{
@@ -405,6 +490,7 @@ namespace OATControl.Firmware
 				StandardErrorEncoding = Encoding.UTF8,
 			};
 			psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+			psi.EnvironmentVariables["PYTHONUNBUFFERED"] = "1"; // whole lines as they are printed, not cut at buffer ends
 			psi.EnvironmentVariables["PLATFORMIO_DISABLE_PROGRESSBAR"] = "true";
 
 			// Keep a Python the user configured elsewhere from leaking into PlatformIO's (private or venv) Python.
@@ -432,20 +518,37 @@ namespace OATControl.Firmware
 			}
 
 			var tcs = new TaskCompletionSource<int>();
-			var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-			process.OutputDataReceived += (s, e) => { if (e.Data != null) stdout?.Invoke(e.Data); };
-			process.ErrorDataReceived += (s, e) => { if (e.Data != null) stderr?.Invoke(e.Data); };
-			process.Exited += (s, e) =>
-			{
-				process.WaitForExit(); // flushes the async output readers
-				tcs.TrySetResult(process.ExitCode);
-			};
-
+			var process = new Process { StartInfo = psi };
 			process.Start();
 			var pid = process.Id;
-			tcs.Task.ContinueWith(t => process.Dispose());
-			process.BeginOutputReadLine();
-			process.BeginErrorReadLine();
+			var output = PumpAsync(process.StandardOutput, stdout, stdoutPartial);
+			var errors = PumpAsync(process.StandardError, stderr, null);
+			Task.Run(async () =>
+			{
+				try
+				{
+					try
+					{
+						await Task.WhenAll(output, errors).ConfigureAwait(false); // both end when the process and its children exit
+					}
+					catch (Exception ex)
+					{
+						OATCommunications.Utilities.Log.WriteLine("FIRMWARE: Reading the output of {0} failed: {1}", exe, ex.Message);
+					}
+
+					process.WaitForExit();
+					tcs.TrySetResult(process.ExitCode);
+				}
+				catch (Exception ex)
+				{
+					tcs.TrySetException(ex); // never leave the caller waiting
+				}
+				finally
+				{
+					process.Dispose();
+				}
+			});
+
 			token.Register(() =>
 			{
 				if (!tcs.Task.IsCompleted)

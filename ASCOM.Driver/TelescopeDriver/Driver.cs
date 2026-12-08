@@ -45,6 +45,7 @@ namespace ASCOM.OpenAstroTracker
 		private bool _targetRaSet;
 		private bool _targetDecSet;
 		private bool _isConnected = false;
+		private int _linkId;
 		private long _fwVersion = 0;
 		private readonly object _fwVersionLock = new object();
 
@@ -217,6 +218,7 @@ namespace ASCOM.OpenAstroTracker
 				{
 					_isConnected = value;
 					SharedResources.Connected = value;
+					_linkId = SharedResources.LinkId;
 				}
 			}
 		}
@@ -921,7 +923,7 @@ namespace ASCOM.OpenAstroTracker
 					SharedResources.WriteProfile(profile);
 					_transform.SiteLatitude = value;
 					_azAltTransform.SiteLatitude = value;
-					if (_isConnected)
+					if (IsConnected)
 					{
 						char sign = value < 0 ? '-' : '+';
 						value = Math.Abs(value);
@@ -956,7 +958,7 @@ namespace ASCOM.OpenAstroTracker
 					SharedResources.WriteProfile(profile);
 					_transform.SiteLongitude = value;
 					_azAltTransform.SiteLongitude = value;
-					if (_isConnected)
+					if (IsConnected)
 					{
 						char sign = value < 0 ? '+' : '-'; // Oat coordinates are negative going East!
 						value = Math.Abs(value);
@@ -978,7 +980,7 @@ namespace ASCOM.OpenAstroTracker
 		{
 			get
 			{
-				if (!_isConnected)
+				if (!IsConnected)
 				{
 					throw new ASCOM.NotConnectedException();
 				}
@@ -1385,7 +1387,7 @@ namespace ASCOM.OpenAstroTracker
 		///     ''' Returns true if there is a valid connection to the driver hardware
 		///     ''' </summary>
 		// TODO check that the driver hardware connection exists and is connected to the hardware
-		private bool IsConnected => SharedResources.Connected && _isConnected;
+		private bool IsConnected => SharedResources.Connected && _isConnected && _linkId == SharedResources.LinkId;
 
 		/// <summary>
 		///     ''' Use this function to throw an exception if we aren't connected to the hardware

@@ -184,6 +184,44 @@ namespace ASCOM.OpenAstroTracker
 		public static int Connections { get; set; } = 0;
 
 		/// <summary>
+		/// The number of the current link to the mount, new each time one is opened. A client is connected only while
+		/// the link it connected on is the current one.
+		/// </summary>
+		public static int LinkId { get; private set; } = 0;
+
+		/// <summary>
+		/// The Wi-Fi connection, used instead of SharedSerial when the port setting is an address rather than a COM port.
+		/// </summary>
+		private static WifiConnection _wifi;
+
+		private static void CloseWifi()
+		{
+			_wifi?.Close();
+			_wifi = null;
+			Connections = 0; // the clients still counted connect again, which opens a new connection
+		}
+
+		private static void ClearBuffers()
+		{
+			if (_wifi != null) _wifi.ClearBuffers(); else SharedSerial.ClearBuffers();
+		}
+
+		private static void Transmit(string message)
+		{
+			if (_wifi != null) _wifi.Transmit(message); else SharedSerial.Transmit(message);
+		}
+
+		private static string ReceiveCounted(int count)
+		{
+			return _wifi != null ? _wifi.ReceiveCounted(count) : SharedSerial.ReceiveCounted(count);
+		}
+
+		private static string ReceiveTerminated(string terminator)
+		{
+			return _wifi != null ? _wifi.ReceiveTerminated(terminator) : SharedSerial.ReceiveTerminated(terminator);
+		}
+
+		/// <summary>
 		/// The possible replies that a Meade command can produce
 		/// </summary>
 		enum ExpectedAnswer
@@ -233,27 +271,40 @@ namespace ASCOM.OpenAstroTracker
 					message += "#";
 				}
 
-				if (SharedSerial.Connected && !String.IsNullOrEmpty(message))
+				if ((_wifi != null || SharedSerial.Connected) && !String.IsNullOrEmpty(message))
 				{
 					LogMessage(LoggingFlags.Serial, $"SendMessage Nr{messageNr,0:0000} - Sending command, expecting {expect} reply for '{message}'");
-					SharedSerial.ClearBuffers();
-					SharedSerial.Transmit(message);
-					switch (expect)
+					try
 					{
-						case ExpectedAnswer.Digit:
-							retVal = SharedSerial.ReceiveCounted(1);
-							break;
-						case ExpectedAnswer.HashTerminated:
-							retVal = SharedSerial.ReceiveTerminated("#");
-							retVal = retVal.TrimEnd('#');
-							break;
-						case ExpectedAnswer.DoubleHashTerminated:
-							retVal = SharedSerial.ReceiveTerminated("#");
-							retVal = retVal.TrimEnd('#');
-							// Protocol returns two #-terminated strings (e.g. :SC returns "1#Updating Planetary Data#").
-							// Return the first string (success indicator); read and discard the trailing info string.
-							SharedSerial.ReceiveTerminated("#");
-							break;
+						ClearBuffers();
+						Transmit(message);
+						switch (expect)
+						{
+							case ExpectedAnswer.Digit:
+								retVal = ReceiveCounted(1);
+								// Over Wi-Fi a digit can be followed by '#', which would end the next command's reply early.
+								_wifi?.DiscardTrailingHash();
+								break;
+							case ExpectedAnswer.HashTerminated:
+								retVal = ReceiveTerminated("#");
+								retVal = retVal.TrimEnd('#');
+								break;
+							case ExpectedAnswer.DoubleHashTerminated:
+								retVal = ReceiveTerminated("#");
+								retVal = retVal.TrimEnd('#');
+								// Protocol returns two #-terminated strings (e.g. :SC returns "1#Updating Planetary Data#").
+								// Return the first string (success indicator); read and discard the trailing info string.
+								ReceiveTerminated("#");
+								break;
+						}
+					}
+					catch (Exception ex) when (_wifi != null && !(ex is TimeoutException))
+					{
+						// The link is gone (mount restarted, Wi-Fi lost). Report disconnected, so clients see it and can
+						// connect again, which opens a new connection.
+						LogMessage(LoggingFlags.Serial, $"SendMessage Nr{messageNr,0:0000} - Wi-Fi connection lost: " + ex.Message);
+						CloseWifi();
+						throw new ASCOM.NotConnectedException("The Wi-Fi connection to the mount was lost: " + ex.Message);
 					}
 
 					LogMessage(LoggingFlags.Serial, $"SendMessage Nr{messageNr,0:0000} - Reply: " + retVal);
@@ -261,7 +312,7 @@ namespace ASCOM.OpenAstroTracker
 				else
 				{
 					LogMessage(LoggingFlags.Serial, $"SendMessage Nr{messageNr,0:0000} - Not connected or Empty Message: " + message);
-					if (!SharedSerial.Connected)
+					if (_wifi == null && !SharedSerial.Connected)
 					{
 						throw new ASCOM.NotConnectedException($"SendMessage called while serial port is disconnected. Command: {message}");
 					}
@@ -292,53 +343,86 @@ namespace ASCOM.OpenAstroTracker
 			set
 			{
 				LogMessage(LoggingFlags.Server, $"Connected Set({value})");
+				string wifiError = null;
 				lock (lockObject)
 				{
 					LogMessage(LoggingFlags.Server, $"Connected Set - {value}");
 					if (value)
 					{
-						if (Connections == 0)
+						// Also after a lost Wi-Fi connection, when other clients are still counted.
+						if (_wifi == null && !SharedSerial.Connected)
 						{
-							LogMessage(LoggingFlags.Server, $"Connected Set - No connections active");
-							try
+							LogMessage(LoggingFlags.Server, $"Connected Set - Not connected to the mount");
+							var host = WifiConnection.GetHost(ReadProfile().ComPort);
+							if (host != null)
 							{
-								SharedSerial.DTREnable = ReadProfile().DtrEnable;
-								SharedSerial.PortName = ReadProfile().ComPort;
-								SharedSerial.ReceiveTimeoutMs = 2000;
-								SharedSerial.Speed = (SerialSpeed)ReadProfile().BaudRate;
+								try
+								{
+									LogMessage(LoggingFlags.Server, $"Connected Set - Attempting to connect over Wi-Fi to {host}:{WifiConnection.Lx200Port}");
+									_wifi = new WifiConnection(host, 2000);
+									_wifi.Transmit(":I#");
+									Thread.Sleep(100);
 
-								LogMessage(LoggingFlags.Server, $"Connected Set - Attempting to connect {SharedSerial.PortName}@{SharedSerial.Speed}");
-								SharedSerial.Connected = true;
+									// The firmware serves one client: a connection it accepts but doesn't serve only shows here.
+									_wifi.ClearBuffers();
+									_wifi.Transmit(":GVP#");
+									var product = _wifi.ReceiveTerminated("#");
+									LogMessage(LoggingFlags.Server, $"Connected Set - Wi-Fi connection succeeded, mount reports {product}");
+								}
+								catch (Exception exception)
+								{
+									CloseWifi();
+									wifiError = $"Could not connect to the mount at {host}:{WifiConnection.Lx200Port}.\n\n{exception.Message}";
+									LogMessage(LoggingFlags.Server, $"Connected Set - Wi-Fi connection failed: " + exception.Message);
+								}
+							}
+							else
+							{
+								try
+								{
+									SharedSerial.DTREnable = ReadProfile().DtrEnable;
+									SharedSerial.PortName = ReadProfile().ComPort;
+									SharedSerial.ReceiveTimeoutMs = 2000;
+									SharedSerial.Speed = (SerialSpeed)ReadProfile().BaudRate;
 
-								Thread.Sleep(1000);
-								LogMessage(LoggingFlags.Server, $"Connected Set - Connection seems to have succeeded.");
+									LogMessage(LoggingFlags.Server, $"Connected Set - Attempting to connect {SharedSerial.PortName}@{SharedSerial.Speed}");
+									SharedSerial.Connected = true;
 
-								SharedSerial.Transmit(":I#");
+									Thread.Sleep(1000);
+									LogMessage(LoggingFlags.Server, $"Connected Set - Connection seems to have succeeded.");
+
+									SharedSerial.Transmit(":I#");
+								}
+								catch (System.IO.IOException exception)
+								{
+									MessageBox.Show("Serial port not opened for " + SharedResources.SharedSerial.PortName,
+										"Invalid port state", MessageBoxButtons.OK, MessageBoxIcon.Error);
+									LogMessage(LoggingFlags.Server, $"Connected Set - Serial port not opened: " + exception.Message);
+								}
+								catch (System.UnauthorizedAccessException exception)
+								{
+									MessageBox.Show("Access denied to serial port " + SharedResources.SharedSerial.PortName,
+										"Access denied", MessageBoxButtons.OK, MessageBoxIcon.Error);
+									LogMessage(LoggingFlags.Server, $"Connected Set - Access denied to serial port: " + exception.Message);
+								}
+								catch (ASCOM.DriverAccessCOMException exception)
+								{
+									MessageBox.Show("ASCOM driver exception: " + exception.Message,
+										"ASCOM driver exception", MessageBoxButtons.OK, MessageBoxIcon.Error);
+									LogMessage(LoggingFlags.Server, $"Connected Set - Driver Access failure: " + exception.Message);
+								}
+								catch (System.Runtime.InteropServices.COMException exception)
+								{
+									MessageBox.Show(
+										"Serial port read timeout for port " + SharedResources.SharedSerial.PortName,
+										"Timeout", MessageBoxButtons.OK, MessageBoxIcon.Error);
+									LogMessage(LoggingFlags.Server, $"Connected Set - Serial port COM Exception: " + exception.Message);
+								}
 							}
-							catch (System.IO.IOException exception)
+
+							if (_wifi != null || SharedSerial.Connected)
 							{
-								MessageBox.Show("Serial port not opened for " + SharedResources.SharedSerial.PortName,
-									"Invalid port state", MessageBoxButtons.OK, MessageBoxIcon.Error);
-								LogMessage(LoggingFlags.Server, $"Connected Set - Serial port not opened: " + exception.Message);
-							}
-							catch (System.UnauthorizedAccessException exception)
-							{
-								MessageBox.Show("Access denied to serial port " + SharedResources.SharedSerial.PortName,
-									"Access denied", MessageBoxButtons.OK, MessageBoxIcon.Error);
-								LogMessage(LoggingFlags.Server, $"Connected Set - Access denied to serial port: " + exception.Message);
-							}
-							catch (ASCOM.DriverAccessCOMException exception)
-							{
-								MessageBox.Show("ASCOM driver exception: " + exception.Message,
-									"ASCOM driver exception", MessageBoxButtons.OK, MessageBoxIcon.Error);
-								LogMessage(LoggingFlags.Server, $"Connected Set - Driver Access failure: " + exception.Message);
-							}
-							catch (System.Runtime.InteropServices.COMException exception)
-							{
-								MessageBox.Show(
-									"Serial port read timeout for port " + SharedResources.SharedSerial.PortName,
-									"Timeout", MessageBoxButtons.OK, MessageBoxIcon.Error);
-								LogMessage(LoggingFlags.Server, $"Connected Set - Serial port COM Exception: " + exception.Message);
+								LinkId++;
 							}
 						}
 						else
@@ -346,7 +430,12 @@ namespace ASCOM.OpenAstroTracker
 							LogMessage(LoggingFlags.Server, $"Connected Set - Already connected with {Connections} connections active");
 						}
 
-						Connections++;
+						// A failed connection isn't counted: the next Connected = true tries again.
+						if (_wifi != null || SharedSerial.Connected)
+						{
+							Connections++;
+						}
+
 						LogMessage(LoggingFlags.Server, $"Connected Set - Connection Count is {Connections} clients");
 					}
 					else
@@ -357,14 +446,36 @@ namespace ASCOM.OpenAstroTracker
 						{
 							Connections = 0;
 							LogMessage(LoggingFlags.Server, $"Connected Set - No Connections remain, sedning Qq# and disconnecting device");
-							SharedSerial.Transmit(":Qq#");
-							SharedSerial.Connected = false;
+							if (_wifi != null)
+							{
+								try
+								{
+									_wifi.Transmit(":Qq#");
+								}
+								catch (Exception exception)
+								{
+									LogMessage(LoggingFlags.Server, $"Connected Set - Sending Qq# over Wi-Fi failed: " + exception.Message);
+								}
+
+								CloseWifi();
+							}
+							else if (SharedSerial.Connected)
+							{
+								SharedSerial.Transmit(":Qq#");
+								SharedSerial.Connected = false;
+							}
 						}
 					}
 				}
+
+				// Not a message box: it would block the client's call until somebody closes it. The client gets the message.
+				if (wifiError != null)
+				{
+					throw new ASCOM.NotConnectedException(wifiError);
+				}
 			}
 
-			get { lock (lockObject) { return SharedSerial.Connected; } }
+			get { lock (lockObject) { return _wifi != null || SharedSerial.Connected; } }
 		}
 
 

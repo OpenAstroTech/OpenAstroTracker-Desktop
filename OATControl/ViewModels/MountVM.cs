@@ -1878,7 +1878,10 @@ namespace OATControl.ViewModels
                     {
                         this.SendOatCommand(":GT#,#", (a) =>
                         {
-                            TrackingRateHz = float.Parse(a.Data, _oatCulture);
+                            if (a.Success)
+                            {
+                                TrackingRateHz = float.Parse(a.Data, _oatCulture);
+                            }
                             failed |= !a.Success;
                         });
 
@@ -1902,7 +1905,7 @@ namespace OATControl.ViewModels
                     this.SendOatCommand(":XGH#,#", (a) => { ha = a.Data; failed |= !a.Success; });
                     if (FirmwareVersion >= 11206)
                     {
-                        this.SendOatCommand(":XGHS#,#", (a) => { hemisphere = a.Data.Substring(0, 1); failed |= !a.Success; });
+                        this.SendOatCommand(":XGHS#,#", (a) => { if (a.Success) { hemisphere = a.Data.Substring(0, 1); } failed |= !a.Success; });
                     }
                     this.SendOatCommand(":XGL#,#", (a) => { siderealTime = a.Data; failed |= !a.Success; });
                     this.SendOatCommand(":XGN#,#", (a) => { network = a.Data; failed |= !a.Success; });
@@ -2764,6 +2767,7 @@ namespace OATControl.ViewModels
 
             ConnectionState = "Connecting. Opening port...";
 
+            ConnectedDevice = device;
             _commHandler = CommunicationHandlerFactory.ConnectToDevice(device);
             if (_commHandler != null)
             {
@@ -2814,6 +2818,8 @@ namespace OATControl.ViewModels
                 }
                 else
                 {
+                    var error = (_commHandler as OATCommunications.CommunicationHandlers.CommunicationHandler)?.LastError;
+                    message = error == null ? "Unable to open the connection." : "Unable to open the connection. " + error;
                     failed = true;
                 }
             }
@@ -4111,6 +4117,11 @@ namespace OATControl.ViewModels
             get { return _connected; }
             set { SetPropertyValue(ref _connected, value, MountConnectedChanged); }
         }
+
+        /// <summary>
+        /// The device string of the last connection attempt, for example "WiFi: OAT (192.168.1.50:4030)". Only valid while MountConnected.
+        /// </summary>
+        public string ConnectedDevice { get; private set; }
 
         private void MountConnectedChanged(bool oldVal, bool newVal)
         {
